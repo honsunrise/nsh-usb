@@ -1,0 +1,46 @@
+[package]
+name = "nsh-usb"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+description = "Cross-platform pure-Rust USB enumeration, descriptor parsing, hotplug, and transfers for Native Shell"
+homepage = "https://github.com/honsunrise/nsh-usb"
+repository = "https://github.com/honsunrise/nsh-usb"
+keywords = ["nsh", "nshm", "usb", "nusb", "hardware"]
+categories = ["hardware-support", "os"]
+readme = "README.md"
+include = [
+  "/src/**",
+  "/tests/**",
+  "/examples/**",
+  "/README.md",
+  "/LICENSE-APACHE",
+  "/Cargo.toml",
+  "/nsh.json",
+]
+
+[features]
+default = ["nsh"]
+nsh = []
+
+[dependencies]
+futures-core = "0.3"
+nsh-core = { version = "=0.11.1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "android", target_os = "windows", target_os = "macos"))'.dependencies]
+nusb = { version = "0.2", features = ["tokio"] }
+
+[dev-dependencies]
+nsh-core = { version = "=0.11.1", features = ["declarations"] }
+tempfile = "3"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
+nsh-engine = { version = "=0.11.1", default-features = false }
+nsh-testing = { version = "=0.11.1", features = ["bundle"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_code = "forbid"

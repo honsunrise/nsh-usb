@@ -1,0 +1,15 @@
+{
+  "name": "nsh-usb-inspector-example",
+  "id": "dev.nsh.usb.example.inspector",
+  "version": "1.0.0",
+  "build": 1,
+  "capabilities": {
+    "windows": true,
+    "application": true
+  },
+  "dependencies": {
+    "nsh-usb": {
+      "path": "../.."
+    }
+  }
+}
