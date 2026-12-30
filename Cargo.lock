@@ -2216,6 +2216,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
+name = "libusb-rs"
+version = "0.1.1"
+dependencies = [
+ "futures-core",
+ "nsh-core",
+ "nusb",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2738,14 +2750,13 @@ dependencies = [
 
 [[package]]
 name = "nsh-usb"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
- "futures-core",
+ "libusb-rs",
  "nsh-core",
  "nsh-engine",
  "nsh-testing",
- "nusb",
- "serde",
+ "serde_json",
  "tempfile",
  "tokio",
 ]

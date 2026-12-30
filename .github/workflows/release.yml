@@ -141,98 +141,135 @@ jobs:
           TARGET_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           python3 - <<'PY'
-          import os, pathlib, re, sys, tomllib
+          import json, os, pathlib, re, sys, tomllib
 
-          subcrate_dirs = []
-          cargo_path = pathlib.Path("Cargo.toml")
-          content = cargo_path.read_text(encoding="utf-8")
-          pkg = tomllib.loads(content)["package"]
-          name = pkg["name"]
-          current = pkg["version"]
+          workspace_manifests = [
+              pathlib.Path("Cargo.toml"),
+              pathlib.Path("crates/nsh-usb/Cargo.toml"),
+          ]
+          internal_deps = ("libusb-rs",)
+          nsh_json_path = pathlib.Path("crates/nsh-usb/nsh.json")
+
+          root_path = pathlib.Path("Cargo.toml")
+          root_pkg = tomllib.loads(root_path.read_text(encoding="utf-8"))["package"]
+          name = root_pkg["name"]
+          current = root_pkg["version"]
           target = os.environ["TARGET_VERSION"]
-
           event = os.environ["EVENT_NAME"]
+
           if event == "push":
               ref_tag = os.environ["REF_NAME"]
               expected = f"v{current}"
               if ref_tag != expected or target != current:
                   sys.exit(f"Tag {ref_tag} does not match Cargo.toml version {current} (expected {expected})")
-              for sub_dir in subcrate_dirs:
-                  sub_path = pathlib.Path(sub_dir) / "Cargo.toml"
-                  sub_data = tomllib.loads(sub_path.read_text(encoding="utf-8"))
-                  sub_ver = sub_data["package"]["version"]
-                  if sub_ver != target:
-                      sys.exit(f"{sub_path} version {sub_ver} does not match release version {target}")
-                  dep = sub_data.get("dependencies", {}).get(name)
-                  dep_ver = dep.get("version") if isinstance(dep, dict) else dep
-                  if dep_ver != f"={target}":
-                      sys.exit(f"{sub_path} dependency {name} version {dep_ver!r} must be '={target}'")
           elif target != current:
-              updated, count = re.subn(
-                  r'(?m)^(version\s*=\s*")[^"]+(")',
-                  rf'\g<1>{target}\g<2>',
-                  content,
-                  count=1,
-              )
-              if count != 1:
-                  sys.exit("Failed to update version in Cargo.toml")
-              cargo_path.write_text(updated, encoding="utf-8")
-
-              dep_pat = re.compile(
-                  r'(?m)^(' + re.escape(name) + r'\s*=\s*\{[^\n}]*version\s*=\s*")[^"]+(")'
-              )
-              for sub_dir in subcrate_dirs:
-                  sub_path = pathlib.Path(sub_dir) / "Cargo.toml"
-                  sub_content = sub_path.read_text(encoding="utf-8")
-                  sub_updated, v_count = re.subn(
+              for manifest_path in workspace_manifests:
+                  content = manifest_path.read_text(encoding="utf-8")
+                  data = tomllib.loads(content)
+                  updated, v_count = re.subn(
                       r'(?m)^(version\s*=\s*")[^"]+(")',
                       rf'\g<1>{target}\g<2>',
-                      sub_content,
+                      content,
                       count=1,
                   )
                   if v_count != 1:
-                      sys.exit(f"Failed to update version in {sub_path}")
-                  sub_updated, d_count = dep_pat.subn(
-                      rf'\g<1>={target}\g<2>',
-                      sub_updated,
-                      count=1,
-                  )
-                  if d_count != 1:
-                      sys.exit(f"Failed to update {name} dependency version in {sub_path}")
-                  sub_path.write_text(sub_updated, encoding="utf-8")
+                      sys.exit(f"Failed to update package version in {manifest_path}")
 
-          print(f"Prepared {name} {target} (v{target})")
+                  deps = data.get("dependencies", {})
+                  for dep_name in internal_deps:
+                      if dep_name not in deps:
+                          continue
+                      dep_pat = re.compile(
+                          r'(?m)^(' + re.escape(dep_name) + r'\s*=\s*\{[^}]*?\bversion\s*=\s*")[^"]+(")'
+                      )
+                      updated, d_count = dep_pat.subn(
+                          rf'\g<1>={target}\g<2>',
+                          updated,
+                          count=1,
+                      )
+                      if d_count != 1:
+                          sys.exit(f"Failed to update {dep_name} dependency version in {manifest_path}")
+
+                  manifest_path.write_text(updated, encoding="utf-8")
+
+              if nsh_json_path.exists():
+                  nsh_data = json.loads(nsh_json_path.read_text(encoding="utf-8"))
+                  nsh_data["version"] = target
+                  nsh_json_path.write_text(json.dumps(nsh_data, indent=2) + "\n", encoding="utf-8")
+
+          for manifest_path in workspace_manifests:
+              data = tomllib.loads(manifest_path.read_text(encoding="utf-8"))
+              pkg_ver = data["package"]["version"]
+              if pkg_ver != target:
+                  sys.exit(f"{manifest_path} version {pkg_ver} does not match release version {target}")
+              deps = data.get("dependencies", {})
+              for dep_name in internal_deps:
+                  if dep_name not in deps:
+                      continue
+                  dep = deps[dep_name]
+                  dep_ver = dep.get("version") if isinstance(dep, dict) else dep
+                  if dep_ver != f"={target}":
+                      sys.exit(f"{manifest_path} dependency {dep_name} version {dep_ver!r} must be '={target}'")
+
+          if nsh_json_path.exists():
+              nsh_ver = json.loads(nsh_json_path.read_text(encoding="utf-8")).get("version")
+              if nsh_ver != target:
+                  sys.exit(f"nsh.json version {nsh_ver!r} does not match release version {target!r}")
+
+          print(f"Prepared {name} workspace {target} (v{target})")
           PY
 
-      - name: Verify formatting, Clippy, tests, and package
+      - name: Verify formatting, Clippy, tests, docs, and workspace package
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           taplo format --check
           cargo fmt --all -- --check
-          cargo clippy --all-targets -- -D warnings
-          cargo clippy --no-default-features --all-targets -- -D warnings
-          cargo test
-          cargo test --no-default-features
-          cargo doc --no-deps
-          cargo publish --dry-run --allow-dirty
+          if [ "$EVENT_NAME" = "push" ]; then
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+            cargo clippy --locked -p libusb-rs --no-default-features --all-targets -- -D warnings
+            cargo clippy --locked -p nsh-usb --no-default-features --all-targets -- -D warnings
+            cargo test --locked --workspace
+            cargo test --locked -p libusb-rs --no-default-features
+            cargo test --locked -p nsh-usb --no-default-features
+            RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps
+            cargo publish --locked --workspace --dry-run
+            if [ -n "$(git status --porcelain)" ]; then
+              echo "::error::Working tree is dirty after tag verification; aborting release."
+              git status --short
+              exit 1
+            fi
+          else
+            cargo clippy --workspace --all-targets -- -D warnings
+            cargo clippy -p libusb-rs --no-default-features --all-targets -- -D warnings
+            cargo clippy -p nsh-usb --no-default-features --all-targets -- -D warnings
+            cargo test --workspace
+            cargo test -p libusb-rs --no-default-features
+            cargo test -p nsh-usb --no-default-features
+            RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+            cargo publish --workspace --dry-run --allow-dirty
+          fi
 
       - name: Check crates.io sparse index
         id: crates_status
         if: github.event_name == 'push' || inputs.publish_crate == true
         env:
-          CRATE_NAME: ${{ needs.prepare.outputs.name }}
           CRATE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           python3 - <<'PY'
           import json, os, pathlib, sys, tomllib, urllib.error, urllib.request
 
-          subcrate_dirs = []
+          workspace_manifests = [
+              pathlib.Path("Cargo.toml"),
+              pathlib.Path("crates/nsh-usb/Cargo.toml"),
+          ]
           ver = os.environ["CRATE_VERSION"]
           ver_base = ver.partition("+")[0]
 
-          crate_names = [os.environ["CRATE_NAME"]]
-          for sub_dir in subcrate_dirs:
-              sub_pkg = tomllib.loads((pathlib.Path(sub_dir) / "Cargo.toml").read_text(encoding="utf-8"))["package"]
-              crate_names.append(sub_pkg["name"])
+          crate_names = [
+              tomllib.loads(p.read_text(encoding="utf-8"))["package"]["name"]
+              for p in workspace_manifests
+          ]
 
           all_published = True
           for name in crate_names:
@@ -249,7 +286,7 @@ jobs:
               url = f"https://index.crates.io/{p}"
               req = urllib.request.Request(
                   url,
-                  headers={"User-Agent": "nsh-usb-release-bot (https://github.com/honsunrise/nsh-usb)"},
+                  headers={"User-Agent": "libusb-rs-release-bot (https://github.com/honsunrise/libusb-rs)"},
               )
               published = False
               try:
@@ -284,12 +321,20 @@ jobs:
               out.write(f"already_published={'true' if all_published else 'false'}\n")
           PY
 
-      - name: Commit version bump, tag, and create GitHub Release
+      - name: Validate crates.io registry token
+        if: (github.event_name == 'push' || inputs.publish_crate == true) && inputs.dry_run != true && steps.crates_status.outputs.already_published != 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::error::CARGO_REGISTRY_TOKEN secret is not configured."
+            exit 1
+          fi
+
+      - name: Commit version bump and push tag
         if: inputs.dry_run != true
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
-          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
           tag="$RELEASE_TAG"
@@ -303,16 +348,16 @@ jobs:
             needs_tag_push=false
             has_version_bump=false
 
-            release_files=(Cargo.toml)
+            release_files=(
+              Cargo.toml
+              crates/nsh-usb/Cargo.toml
+            )
+            if [ -f crates/nsh-usb/nsh.json ]; then
+              release_files+=(crates/nsh-usb/nsh.json)
+            fi
             if [ -f Cargo.lock ] && git ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
               release_files+=(Cargo.lock)
             fi
-            for sub in ; do
-              release_files+=("${sub}/Cargo.toml")
-              if [ -f "${sub}/Cargo.lock" ] && git ls-files --error-unmatch "${sub}/Cargo.lock" >/dev/null 2>&1; then
-                release_files+=("${sub}/Cargo.lock")
-              fi
-            done
 
             if ! git diff --quiet -- "${release_files[@]}"; then
               git add -- "${release_files[@]}"
@@ -366,6 +411,12 @@ jobs:
             fi
           fi
 
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::Working tree must be clean before publishing."
+            git status --short
+            exit 1
+          fi
+
           head_sha=$(git rev-parse HEAD)
           if ! git fetch --no-tags origin "refs/tags/${tag}"; then
             echo "::error::Remote tag ${tag} could not be fetched from origin."
@@ -375,23 +426,6 @@ jobs:
           if [ -z "$remote_tag_sha" ] || [ "$remote_tag_sha" != "$head_sha" ]; then
             echo "::error::Remote tag ${tag} points to ${remote_tag_sha:-<non-commit>}, not verified HEAD ${head_sha}."
             exit 1
-          fi
-
-          ver_without_build="${RELEASE_VERSION%%+*}"
-          is_prerelease=false
-          if [[ "$ver_without_build" == *-* ]]; then
-            is_prerelease=true
-          fi
-
-          release_args=(--verify-tag --title "$tag" --generate-notes)
-          if [ "$is_prerelease" = "true" ]; then
-            release_args+=(--prerelease)
-          fi
-
-          if ! existing_prerelease=$(gh release view "$tag" --json isPrerelease --jq .isPrerelease 2>/dev/null); then
-            gh release create "$tag" "${release_args[@]}"
-          elif [ "$existing_prerelease" != "$is_prerelease" ]; then
-            gh release edit "$tag" --prerelease="$is_prerelease"
           fi
 
       - name: Publish crate(s) to crates.io
@@ -408,17 +442,23 @@ jobs:
           tag="$RELEASE_TAG"
 
           if [ "$DRY_RUN" = "true" ]; then
-            echo "Dry run enabled; skipping crates.io upload for ${name} ${ver}."
+            echo "Dry run enabled; skipping crates.io upload for ${name} workspace ${ver}."
             {
               echo "## Release Summary"
               echo "- Mode: **dry-run**"
-              echo "- Crate: \`${name} ${ver}\` (verified, not uploaded)"
+              echo "- Workspace: \`libusb-rs\`, \`nsh-usb\` \`${ver}\` (verified, not uploaded)"
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
           if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
             echo "::error::CARGO_REGISTRY_TOKEN secret is not configured."
+            exit 1
+          fi
+
+          if [ -n "$(git status --porcelain)" ]; then
+            echo "::error::Working tree must be clean before publishing to crates.io."
+            git status --short
             exit 1
           fi
 
@@ -434,10 +474,12 @@ jobs:
           fi
 
           python3 - <<'PY'
-          import json, os, pathlib, subprocess, sys, time, tomllib, urllib.error, urllib.request
+          import json, os, pathlib, subprocess, tomllib, urllib.error, urllib.request
 
-          subcrate_dirs = []
-          root_name = os.environ["RELEASE_NAME"]
+          workspace_manifests = [
+              pathlib.Path("Cargo.toml"),
+              pathlib.Path("crates/nsh-usb/Cargo.toml"),
+          ]
           ver = os.environ["RELEASE_VERSION"]
 
           def is_published(crate_name: str, target_ver: str) -> bool:
@@ -453,7 +495,7 @@ jobs:
               url = f"https://index.crates.io/{p}"
               req = urllib.request.Request(
                   url,
-                  headers={"User-Agent": "nsh-usb-release-bot (https://github.com/honsunrise/nsh-usb)"},
+                  headers={"User-Agent": "libusb-rs-release-bot (https://github.com/honsunrise/libusb-rs)"},
               )
               try:
                   with urllib.request.urlopen(req, timeout=15) as resp:
@@ -471,43 +513,66 @@ jobs:
                       raise
               return False
 
-          crates = [(root_name, None)]
-          for sub_dir in subcrate_dirs:
-              manifest = pathlib.Path(sub_dir) / "Cargo.toml"
-              sub_name = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]["name"]
-              crates.append((sub_name, str(manifest)))
+          crate_names = [
+              tomllib.loads(p.read_text(encoding="utf-8"))["package"]["name"]
+              for p in workspace_manifests
+          ]
 
-          summary = ["## Release Summary"]
-          for idx, (crate_name, manifest) in enumerate(crates):
+          already = []
+          pending = []
+          for crate_name in crate_names:
               if is_published(crate_name, ver):
                   print(f"{crate_name} {ver} is already published on crates.io; skipping.")
-                  summary.append(f"- Skipped `{crate_name} {ver}` (already published)")
-                  continue
+                  already.append(crate_name)
+              else:
+                  pending.append(crate_name)
 
-              cmd = ["cargo", "publish"]
-              if manifest is not None:
-                  cmd.extend(["--manifest-path", manifest])
-              print(f"Publishing {crate_name} {ver}...")
+          summary = ["## Release Summary"]
+          for crate_name in already:
+              summary.append(f"- Skipped `{crate_name} {ver}` (already published)")
+
+          if pending:
+              cmd = ["cargo", "publish", "--locked", "--workspace"]
+              for crate_name in already:
+                  cmd.extend(["--exclude", crate_name])
+              print(f"Publishing workspace crates ({', '.join(pending)}) {ver}...")
               subprocess.run(cmd, check=True)
-              summary.append(f"- Published `{crate_name} {ver}` to crates.io")
-
-              if idx == 0 and len(crates) > 1:
-                  print(f"Waiting for {crate_name} {ver} to appear in crates.io sparse index...")
-                  for _ in range(36):
-                      if is_published(crate_name, ver):
-                          break
-                      time.sleep(5)
-                  else:
-                      sys.exit(f"::error::Timed out waiting for {crate_name} {ver} in crates.io sparse index.")
+              for crate_name in pending:
+                  summary.append(f"- Published `{crate_name} {ver}` to crates.io")
 
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
               out.write("\n".join(summary) + "\n")
           PY
+
+      - name: Create GitHub Release
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          tag="$RELEASE_TAG"
+          ver_without_build="${RELEASE_VERSION%%+*}"
+          is_prerelease=false
+          if [[ "$ver_without_build" == *-* ]]; then
+            is_prerelease=true
+          fi
+
+          release_args=(--verify-tag --title "$tag" --generate-notes)
+          if [ "$is_prerelease" = "true" ]; then
+            release_args+=(--prerelease)
+          fi
+
+          if ! existing_prerelease=$(gh release view "$tag" --json isPrerelease --jq .isPrerelease 2>/dev/null); then
+            gh release create "$tag" "${release_args[@]}"
+          elif [ "$existing_prerelease" != "$is_prerelease" ]; then
+            gh release edit "$tag" --prerelease="$is_prerelease"
+          fi
 
       - name: Record already-published summary
         if: steps.crates_status.outputs.already_published == 'true'
         run: |
           {
             echo "## Release Summary"
-            echo "- \`${{ needs.prepare.outputs.name }} ${{ needs.prepare.outputs.version }}\` is already published on crates.io (skipped)"
+            echo "- \`libusb-rs\`, \`nsh-usb\` \`${{ needs.prepare.outputs.version }}\` are already published on crates.io (skipped)"
           } >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,6 @@
-//! Native Shell (`nshm`) USB types, `UsbDevice` class, and `Usb` module bindings.
+//! Pure-Rust cross-platform USB device enumeration, hotplug watching, interface claiming,
+//! and control/bulk/interrupt transfers powered by `nusb` and Tokio.
 
-use std::cell::RefCell;
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -24,7 +24,6 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(any(
     target_os = "linux",
@@ -49,10 +48,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 ))]
 use std::time::Duration;
 
-use nsh_core::element::{
-    CallCx, Callback, CallbackArgs, ClassDef, Instance, JsError, JsHost, JsObject, JsOwned, PropEnum,
-    PropError, Spawned, Stop, System, TsTypes, class, module, spawn,
-};
 #[cfg(any(
     target_os = "linux",
     target_os = "android",
@@ -87,8 +82,11 @@ use tokio::sync::mpsc;
 ))]
 use tokio::sync::{oneshot, watch};
 
-use crate::descriptor::{parse_config_descriptor, parse_config_descriptor_with_usb_version};
 use crate::error::UsbError;
+use crate::types::{
+    UsbConfigDescriptor, UsbControlRequest, UsbControlType, UsbDeviceInfo, UsbDirection, UsbEndpointInfo,
+    UsbHotplugEvent, UsbInterfaceInfo, UsbRecipient, UsbTransferType,
+};
 
 #[cfg(any(
     target_os = "linux",
@@ -111,195 +109,6 @@ const MAX_IN_TRANSFER_LENGTH: usize = 64 * 1024 * 1024;
     all(test, target_os = "android")
 ))]
 const USB_LANGID_EN_US: u16 = 0x0409;
-
-/// USB endpoint transfer direction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PropEnum)]
-#[non_exhaustive]
-pub enum UsbDirection {
-    /// Host-to-device (`OUT`, bit 7 = 0).
-    Out,
-    /// Device-to-host (`IN`, bit 7 = 1).
-    In,
-}
-
-/// USB endpoint transfer type.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PropEnum)]
-#[non_exhaustive]
-pub enum UsbTransferType {
-    /// Control endpoint (EP0).
-    Control,
-    /// Isochronous streaming endpoint.
-    Isochronous,
-    /// Bulk data endpoint.
-    Bulk,
-    /// Interrupt polling endpoint.
-    Interrupt,
-}
-
-/// USB control transfer request type (`bmRequestType` bits 5..=6).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PropEnum)]
-#[non_exhaustive]
-pub enum UsbControlType {
-    /// Standard USB device request.
-    Standard,
-    /// Class-specific request (HID, CDC, Audio, etc.).
-    Class,
-    /// Vendor-specific request.
-    Vendor,
-}
-
-/// USB control transfer recipient (`bmRequestType` bits 0..=4).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PropEnum)]
-#[non_exhaustive]
-pub enum UsbRecipient {
-    /// Device recipient.
-    Device,
-    /// Interface recipient.
-    Interface,
-    /// Endpoint recipient.
-    Endpoint,
-    /// Other recipient.
-    Other,
-}
-
-/// Enumerated USB device metadata (numeric byte fields represented as `u16`).
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
-#[non_exhaustive]
-pub struct UsbDeviceInfo {
-    /// Stable device identifier string matching `UsbDevice.open(id)`.
-    pub id: String,
-    /// USB bus number (`0..=255`).
-    pub bus_number: u16,
-    /// USB device address on the bus (`0..=255`).
-    pub device_address: u16,
-    /// 16-bit USB Vendor ID (`idVendor`).
-    pub vendor_id: u16,
-    /// 16-bit USB Product ID (`idProduct`).
-    pub product_id: u16,
-    /// Device class (`bDeviceClass`, `0..=255`).
-    pub device_class: u16,
-    /// Device subclass (`bDeviceSubClass`, `0..=255`).
-    pub device_subclass: u16,
-    /// Device protocol (`bDeviceProtocol`, `0..=255`).
-    pub device_protocol: u16,
-    /// Cached manufacturer string descriptor, if available without device I/O.
-    pub manufacturer: Option<String>,
-    /// Cached product string descriptor, if available without device I/O.
-    pub product: Option<String>,
-    /// Cached serial number string descriptor, if available without device I/O.
-    pub serial_number: Option<String>,
-    /// Negotiated USB link speed (`"low" | "full" | "high" | "super" | "superPlus"`).
-    pub speed: Option<String>,
-}
-
-/// Decoded USB endpoint descriptor.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
-#[non_exhaustive]
-pub struct UsbEndpointInfo {
-    /// Raw endpoint address byte (`0..=255`, bit 7 encodes direction).
-    pub endpoint_address: u16,
-    /// Endpoint direction (`"in"` or `"out"`).
-    pub direction: UsbDirection,
-    /// Endpoint transfer type.
-    pub transfer_type: UsbTransferType,
-    /// Maximum packet size in bytes.
-    pub max_packet_size: u16,
-    /// Polling interval (`bInterval`, `0..=255`).
-    pub interval: u16,
-}
-
-/// Decoded USB interface alternate setting descriptor.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
-#[non_exhaustive]
-pub struct UsbInterfaceInfo {
-    /// Interface number (`bInterfaceNumber`, `0..=255`).
-    pub interface_number: u16,
-    /// Alternate setting (`bAlternateSetting`, `0..=255`).
-    pub alternate_setting: u16,
-    /// Interface class (`bInterfaceClass`, `0..=255`).
-    pub interface_class: u16,
-    /// Interface subclass (`bInterfaceSubClass`, `0..=255`).
-    pub interface_subclass: u16,
-    /// Interface protocol (`bInterfaceProtocol`, `0..=255`).
-    pub interface_protocol: u16,
-    /// Endpoints exposed by this alternate setting.
-    pub endpoints: Vec<UsbEndpointInfo>,
-}
-
-/// Decoded USB configuration descriptor.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
-#[non_exhaustive]
-pub struct UsbConfigDescriptor {
-    /// Configuration selector value (`bConfigurationValue`, `0..=255`).
-    pub configuration_value: u16,
-    /// Maximum bus power draw in milliamperes (`mA`).
-    pub max_power_ma: u16,
-    /// Whether the device reports being self-powered.
-    pub self_powered: bool,
-    /// Whether remote wakeup is supported.
-    pub remote_wakeup: bool,
-    /// Interfaces and alternate settings belonging to this configuration.
-    pub interfaces: Vec<UsbInterfaceInfo>,
-}
-
-/// USB control transfer setup packet parameters.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
-#[non_exhaustive]
-pub struct UsbControlRequest {
-    /// Request type (`"standard" | "class" | "vendor"`).
-    pub control_type: UsbControlType,
-    /// Request recipient (`"device" | "interface" | "endpoint" | "other"`).
-    pub recipient: UsbRecipient,
-    /// `bRequest` byte (`0..=255`).
-    pub request: u16,
-    /// `wValue` 16-bit field.
-    pub value: u16,
-    /// `wIndex` 16-bit field.
-    pub index: u16,
-}
-
-impl UsbControlRequest {
-    /// Constructs a USB control setup request.
-    pub fn new(
-        control_type: UsbControlType,
-        recipient: UsbRecipient,
-        request: u16,
-        value: u16,
-        index: u16,
-    ) -> Self {
-        Self {
-            control_type,
-            recipient,
-            request,
-            value,
-            index,
-        }
-    }
-}
-
-/// Hotplug notification emitted by `Usb.watchDevices`.
-#[derive(Clone, Debug, PartialEq, Eq, JsObject)]
-#[non_exhaustive]
-pub struct UsbHotplugEvent {
-    /// Event kind (`"connected"` or `"disconnected"`).
-    pub kind: String,
-    /// Device metadata associated with the hotplug event.
-    pub device: UsbDeviceInfo,
-}
-
-/// Authorizes USB subsystem access against `System` capabilities.
-pub fn authorize_usb_access(sys: &System, resource: &str) -> Result<(), UsbError> {
-    if sys.access.is_unrestricted() || sys.access.allows_application() {
-        return Ok(());
-    }
-    Err(UsbError::AccessDenied {
-        permission: "application",
-        resource: resource.to_owned(),
-        message: format!(
-            "nsh-usb access to '{resource}' is not granted (requires unrestricted access or capabilities.application)"
-        ),
-    })
-}
 
 #[cfg(any(
     target_os = "linux",
@@ -1238,9 +1047,11 @@ struct OpenUsbState {
     configuring: bool,
 }
 
-/// Open USB device handle supporting descriptor inspection, interface claiming, and transfers.
-#[class]
-pub struct UsbDevice {
+/// Cloneable handle to an open [`UsbDevice`] for concurrent async transfers.
+///
+/// Unlike [`UsbDevice`], dropping a `UsbDeviceHandle` does not close the underlying device.
+#[derive(Clone)]
+pub struct UsbDeviceHandle {
     #[cfg(any(
         target_os = "linux",
         target_os = "android",
@@ -1256,15 +1067,20 @@ pub struct UsbDevice {
         target_os = "macos"
     ))]
     closed_tx: watch::Sender<bool>,
-    device_id: String,
+    device_id: Arc<str>,
 }
 
-impl UsbDevice {
-    fn with_live_device<R>(this: &Instance<Self>, f: impl FnOnce(&Self) -> R) -> Result<R, UsbError> {
-        if this.is_disposed() {
-            return Err(UsbError::Closed("USB device has been disposed".to_owned()));
-        }
-        Ok(this.with(f))
+/// Open USB device handle supporting descriptor inspection, interface claiming, and transfers.
+///
+/// Dropping a `UsbDevice` closes the handle, cancels in-flight bulk/interrupt transfers, and
+/// releases claimed interfaces once active transfers complete.
+pub struct UsbDevice {
+    handle: UsbDeviceHandle,
+}
+
+impl Drop for UsbDevice {
+    fn drop(&mut self) {
+        self.close();
     }
 }
 
@@ -1290,17 +1106,10 @@ impl UsbDevice {
     }
 }
 
-impl Drop for UsbDevice {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-#[class]
 impl UsbDevice {
-    /// Opens a USB device by the `id` string returned from `Usb.listDevices()`.
-    pub async fn open(device_id: String, sys: System) -> Result<Self, JsError> {
-        authorize_usb_access(&sys, &device_id)?;
+    /// Opens a USB device by the `id` string returned from [`list_devices`].
+    pub async fn open(device_id: impl Into<String>) -> Result<Self, UsbError> {
+        let device_id = device_id.into();
 
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
@@ -1317,29 +1126,94 @@ impl UsbDevice {
             verify_opened_device_matches(&info, &device, &device_id).await?;
             let (closed_tx, _closed_rx) = watch::channel(false);
             Ok(Self {
-                state: Arc::new(Mutex::new(Some(OpenUsbState {
-                    device,
-                    claimed_interfaces: BTreeMap::new(),
-                    claiming_interfaces: BTreeSet::new(),
-                    configuring: false,
-                }))),
-                open: Arc::new(AtomicBool::new(true)),
-                closed_tx,
-                device_id,
+                handle: UsbDeviceHandle {
+                    state: Arc::new(Mutex::new(Some(OpenUsbState {
+                        device,
+                        claimed_interfaces: BTreeMap::new(),
+                        claiming_interfaces: BTreeSet::new(),
+                        configuring: false,
+                    }))),
+                    open: Arc::new(AtomicBool::new(true)),
+                    closed_tx,
+                    device_id: Arc::from(device_id),
+                },
             })
         }
 
         #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
         {
+            let _ = device_id;
             Err(UsbError::Unsupported(
                 "opening USB devices by enumerated ID is not supported on this platform".to_owned(),
-            )
-            .into())
+            ))
         }
     }
 
+    /// Returns a cloneable [`UsbDeviceHandle`] sharing the underlying open device state.
+    pub fn handle(&self) -> UsbDeviceHandle {
+        self.handle.clone()
+    }
+
     /// Decodes all configuration, interface, and endpoint descriptors cached by the OS.
-    pub fn configurations(&self) -> Result<Vec<UsbConfigDescriptor>, JsError> {
+    pub fn configurations(&self) -> Result<Vec<UsbConfigDescriptor>, UsbError> {
+        self.handle.configurations()
+    }
+
+    /// Claims a USB interface (`0..=255`) for exclusive endpoint I/O.
+    pub async fn claim_interface(&self, iface: u16) -> Result<(), UsbError> {
+        self.handle.claim_interface(iface).await
+    }
+
+    /// Releases a previously claimed USB interface (`0..=255`).
+    pub fn release_interface(&self, iface: u16) -> Result<(), UsbError> {
+        self.handle.release_interface(iface)
+    }
+
+    /// Performs an inbound USB control transfer on EP0.
+    pub async fn control_in(&self, setup: UsbControlRequest, length: u16) -> Result<Vec<u8>, UsbError> {
+        self.handle.control_in(setup, length).await
+    }
+
+    /// Performs an outbound USB control transfer on EP0, returning bytes transferred.
+    pub async fn control_out(&self, setup: UsbControlRequest, data: Vec<u8>) -> Result<u32, UsbError> {
+        self.handle.control_out(setup, data).await
+    }
+
+    /// Performs an inbound USB bulk transfer on a claimed interface endpoint.
+    pub async fn bulk_in(&self, endpoint: u16, length: u32) -> Result<Vec<u8>, UsbError> {
+        self.handle.bulk_in(endpoint, length).await
+    }
+
+    /// Performs an outbound USB bulk transfer on a claimed interface endpoint.
+    pub async fn bulk_out(&self, endpoint: u16, data: Vec<u8>) -> Result<u32, UsbError> {
+        self.handle.bulk_out(endpoint, data).await
+    }
+
+    /// Performs an inbound USB interrupt transfer on a claimed interface endpoint.
+    pub async fn interrupt_in(&self, endpoint: u16, length: u32) -> Result<Vec<u8>, UsbError> {
+        self.handle.interrupt_in(endpoint, length).await
+    }
+
+    /// Closes the USB device handle for new operations, cancels in-flight bulk/interrupt
+    /// transfers, and releases claimed interfaces once active transfers complete.
+    pub fn close(&self) {
+        self.handle.close();
+    }
+
+    /// Whether the USB device handle is still open.
+    pub fn is_open(&self) -> bool {
+        self.handle.is_open()
+    }
+
+    /// Identifier string of the opened USB device.
+    pub fn id(&self) -> &str {
+        self.handle.id()
+    }
+}
+
+impl UsbDeviceHandle {
+    /// Decodes all configuration, interface, and endpoint descriptors cached by the OS.
+    pub fn configurations(&self) -> Result<Vec<UsbConfigDescriptor>, UsbError> {
         #[cfg(not(any(
             target_os = "linux",
             target_os = "android",
@@ -1349,8 +1223,7 @@ impl UsbDevice {
         {
             Err(UsbError::Unsupported(
                 "USB device descriptor inspection is not supported on this platform".to_owned(),
-            )
-            .into())
+            ))
         }
 
         #[cfg(any(
@@ -1360,8 +1233,8 @@ impl UsbDevice {
             target_os = "macos"
         ))]
         {
-            let guard = Self::lock_state(&self.state)?;
-            let state = Self::require_open_state(&guard)?;
+            let guard = UsbDevice::lock_state(&self.state)?;
+            let state = UsbDevice::require_open_state(&guard)?;
 
             let configs = state
                 .device
@@ -1418,7 +1291,7 @@ impl UsbDevice {
     }
 
     /// Claims a USB interface (`0..=255`) for exclusive endpoint I/O.
-    pub async fn claim_interface(this: Instance<Self>, iface: u16) -> Result<(), JsError> {
+    pub async fn claim_interface(&self, iface: u16) -> Result<(), UsbError> {
         let iface_u8 = validate_u8_range("iface", iface)?;
 
         #[cfg(not(any(
@@ -1428,12 +1301,10 @@ impl UsbDevice {
             target_os = "macos"
         )))]
         {
-            Self::with_live_device(&this, |_| ())?;
             let _ = iface_u8;
             Err(UsbError::Unsupported(
                 "native USB interface claiming is not supported on this platform".to_owned(),
-            )
-            .into())
+            ))
         }
 
         #[cfg(any(
@@ -1443,28 +1314,26 @@ impl UsbDevice {
             target_os = "macos"
         ))]
         {
-            let (state, open_flag, mut closed_rx) = Self::with_live_device(&this, |dev| {
-                (dev.state.clone(), dev.open.clone(), dev.closed_tx.subscribe())
-            })?;
+            let state = self.state.clone();
+            let open_flag = self.open.clone();
+            let mut closed_rx = self.closed_tx.subscribe();
             let runtime = require_tokio_runtime("claimInterface")?;
 
             let claim_guard;
             let device = {
-                let mut guard = Self::lock_state(&state)?;
+                let mut guard = UsbDevice::lock_state(&state)?;
                 let open = guard
                     .as_mut()
                     .ok_or_else(|| UsbError::Closed("USB device is closed".to_owned()))?;
                 if open.configuring {
                     return Err(UsbError::Busy(
                         "USB interface cannot be claimed while device configuration is changing".to_owned(),
-                    )
-                    .into());
+                    ));
                 }
                 if open.claiming_interfaces.contains(&iface_u8) {
                     return Err(UsbError::Busy(format!(
                         "USB interface {iface_u8} is already being claimed or changing state"
-                    ))
-                    .into());
+                    )));
                 }
                 if open.claimed_interfaces.contains_key(&iface_u8) {
                     return Ok(());
@@ -1483,13 +1352,13 @@ impl UsbDevice {
             )
             .await?;
 
-            let mut guard = Self::lock_state(&state)?;
+            let mut guard = UsbDevice::lock_state(&state)?;
             if !open_flag.load(Ordering::Acquire) || guard.is_none() {
                 drop(guard);
                 // Drop the OS interface BEFORE ClaimGuard removes claiming_interfaces.
                 drop(claimed);
                 drop(claim_guard);
-                return Err(UsbError::Closed("USB device closed during claim_interface".to_owned()).into());
+                return Err(UsbError::Closed("USB device closed during claim_interface".to_owned()));
             }
             if let Some(open) = guard.as_mut() {
                 let endpoints = snapshot_interface_endpoints(&claimed);
@@ -1509,7 +1378,7 @@ impl UsbDevice {
     }
 
     /// Releases a previously claimed USB interface (`0..=255`).
-    pub fn release_interface(&mut self, iface: u16) -> Result<(), JsError> {
+    pub fn release_interface(&self, iface: u16) -> Result<(), UsbError> {
         let iface_u8 = validate_u8_range("iface", iface)?;
 
         #[cfg(not(any(
@@ -1522,8 +1391,7 @@ impl UsbDevice {
             let _ = iface_u8;
             Err(UsbError::Unsupported(
                 "native USB interface release is not supported on this platform".to_owned(),
-            )
-            .into())
+            ))
         }
 
         #[cfg(any(
@@ -1534,33 +1402,29 @@ impl UsbDevice {
         ))]
         {
             let removed = {
-                let mut guard = Self::lock_state(&self.state)?;
+                let mut guard = UsbDevice::lock_state(&self.state)?;
                 let open = guard
                     .as_mut()
                     .ok_or_else(|| UsbError::Closed("USB device is closed".to_owned()))?;
                 if open.configuring {
                     return Err(UsbError::Busy(
                         "USB interface cannot be released while device configuration is changing".to_owned(),
-                    )
-                    .into());
+                    ));
                 }
                 if open.claiming_interfaces.contains(&iface_u8) {
                     return Err(UsbError::Busy(format!(
                         "USB interface {iface_u8} is currently being claimed or used by a control transfer"
-                    ))
-                    .into());
+                    )));
                 }
                 let Some(entry) = open.claimed_interfaces.get(&iface_u8) else {
                     return Err(UsbError::NotFound(format!(
                         "USB interface {iface_u8} is not currently claimed"
-                    ))
-                    .into());
+                    )));
                 };
                 if entry.in_flight.load(Ordering::Acquire) > 0 {
                     return Err(UsbError::Busy(format!(
                         "USB interface {iface_u8} cannot be released while transfers are in flight"
-                    ))
-                    .into());
+                    )));
                 }
                 open.claimed_interfaces.remove(&iface_u8)
             };
@@ -1575,11 +1439,7 @@ impl UsbDevice {
     /// already-submitted EP0 control transfer, submission is synchronized with `close()` under
     /// the device state lock and once submitted the transfer and any held interface lease stay
     /// alive until completion or timeout.
-    pub async fn control_in(
-        this: Instance<Self>,
-        setup: UsbControlRequest,
-        length: u16,
-    ) -> Result<Vec<u8>, JsError> {
+    pub async fn control_in(&self, setup: UsbControlRequest, length: u16) -> Result<Vec<u8>, UsbError> {
         let request = validate_u8_range("request", setup.request)?;
 
         #[cfg(not(any(
@@ -1589,18 +1449,16 @@ impl UsbDevice {
             target_os = "macos"
         )))]
         {
-            Self::with_live_device(&this, |_| ())?;
             let _ = (&setup, request, length);
-            Err(
-                UsbError::Unsupported("USB control transfers are not supported on this platform".to_owned())
-                    .into(),
-            )
+            Err(UsbError::Unsupported(
+                "USB control transfers are not supported on this platform".to_owned(),
+            ))
         }
 
         #[cfg(target_os = "windows")]
         {
-            let (state, closed_rx) =
-                Self::with_live_device(&this, |dev| (dev.state.clone(), dev.closed_tx.subscribe()))?;
+            let state = self.state.clone();
+            let closed_rx = self.closed_tx.subscribe();
             let runtime = require_tokio_runtime("controlIn")?;
             let control = ControlIn {
                 control_type: to_control_type(setup.control_type),
@@ -1611,9 +1469,9 @@ impl UsbDevice {
                 length,
             };
             let (lease, submitted) = {
-                let guard = Self::lock_state(&state)?;
+                let guard = UsbDevice::lock_state(&state)?;
                 if *closed_rx.borrow() || guard.is_none() {
-                    return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                    return Err(UsbError::Closed("USB device is closed".to_owned()));
                 }
                 let lease =
                     acquire_claimed_interface_for_control_locked(&guard, setup.recipient, setup.index)?;
@@ -1622,22 +1480,21 @@ impl UsbDevice {
                 );
                 (lease, submitted)
             };
-            let data = run_managed_control_op(&runtime, async move {
+            run_managed_control_op(&runtime, async move {
                 let res = submitted.await.map_err(UsbError::from);
                 drop(lease);
                 res
             })
-            .await?;
-            Ok(data)
+            .await
         }
 
         #[cfg(target_os = "linux")]
         {
-            let (state, mut closed_rx) =
-                Self::with_live_device(&this, |dev| (dev.state.clone(), dev.closed_tx.subscribe()))?;
+            let state = self.state.clone();
+            let mut closed_rx = self.closed_tx.subscribe();
             let runtime = require_tokio_runtime("controlIn")?;
             if *closed_rx.borrow() {
-                return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                return Err(UsbError::Closed("USB device is closed".to_owned()));
             }
             let control = ControlIn {
                 control_type: to_control_type(setup.control_type),
@@ -1659,35 +1516,32 @@ impl UsbDevice {
             // Synchronize eager submission with `close()` under the state lock so `close()`
             // prevents any unstarted EP0 control transfer from submitting to hardware.
             let submitted = {
-                let guard = Self::lock_state(&state)?;
+                let guard = UsbDevice::lock_state(&state)?;
                 if *closed_rx.borrow() || guard.is_none() {
                     drop(guard);
                     drop(handle);
-                    return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                    return Err(UsbError::Closed("USB device is closed".to_owned()));
                 }
-                let open = Self::require_open_state(&guard)?;
+                let open = UsbDevice::require_open_state(&guard)?;
                 if open.configuring {
                     drop(guard);
                     drop(handle);
-                    return Err(
-                        UsbError::Busy("USB device configuration is currently changing".to_owned()).into()
-                    );
+                    return Err(UsbError::Busy("USB device configuration is currently changing".to_owned()));
                 }
                 handle.submit_control_in(control, DEFAULT_TRANSFER_TIMEOUT)
             };
-            let data = run_managed_control_op(&runtime, async move {
+            run_managed_control_op(&runtime, async move {
                 let res = submitted.await.map_err(UsbError::from);
                 drop(handle);
                 res
             })
-            .await?;
-            Ok(data)
+            .await
         }
 
         #[cfg(any(target_os = "macos", target_os = "android"))]
         {
-            let (state, closed_rx) =
-                Self::with_live_device(&this, |dev| (dev.state.clone(), dev.closed_tx.subscribe()))?;
+            let state = self.state.clone();
+            let closed_rx = self.closed_tx.subscribe();
             let runtime = require_tokio_runtime("controlIn")?;
             let control = ControlIn {
                 control_type: to_control_type(setup.control_type),
@@ -1698,15 +1552,13 @@ impl UsbDevice {
                 length,
             };
             let (lease, submitted) = {
-                let guard = Self::lock_state(&state)?;
+                let guard = UsbDevice::lock_state(&state)?;
                 if *closed_rx.borrow() {
-                    return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                    return Err(UsbError::Closed("USB device is closed".to_owned()));
                 }
-                let open = Self::require_open_state(&guard)?;
+                let open = UsbDevice::require_open_state(&guard)?;
                 if open.configuring {
-                    return Err(
-                        UsbError::Busy("USB device configuration is currently changing".to_owned()).into()
-                    );
+                    return Err(UsbError::Busy("USB device configuration is currently changing".to_owned()));
                 }
                 let lease = acquire_optional_claimed_interface_for_control_locked(
                     open,
@@ -1718,13 +1570,12 @@ impl UsbDevice {
                 );
                 (lease, submitted)
             };
-            let data = run_managed_control_op(&runtime, async move {
+            run_managed_control_op(&runtime, async move {
                 let res = submitted.await.map_err(UsbError::from);
                 drop(lease);
                 res
             })
-            .await?;
-            Ok(data)
+            .await
         }
     }
 
@@ -1735,11 +1586,7 @@ impl UsbDevice {
     /// and `nusb::Endpoint::clear_halt` so host-side kernel state and data toggles stay
     /// synchronized. Rejects new submissions once the device is closed; submission is
     /// synchronized with `close()` under the device state lock.
-    pub async fn control_out(
-        this: Instance<Self>,
-        setup: UsbControlRequest,
-        data: Vec<u8>,
-    ) -> Result<u32, JsError> {
+    pub async fn control_out(&self, setup: UsbControlRequest, data: Vec<u8>) -> Result<u32, UsbError> {
         let request = validate_u8_range("request", setup.request)?;
         let transfer_len = validate_control_out_length(data.len())?;
 
@@ -1750,12 +1597,10 @@ impl UsbDevice {
             target_os = "macos"
         )))]
         {
-            Self::with_live_device(&this, |_| ())?;
             let _ = (&setup, request, &data, transfer_len);
-            Err(
-                UsbError::Unsupported("USB control transfers are not supported on this platform".to_owned())
-                    .into(),
-            )
+            Err(UsbError::Unsupported(
+                "USB control transfers are not supported on this platform".to_owned(),
+            ))
         }
 
         #[cfg(any(
@@ -1765,16 +1610,16 @@ impl UsbDevice {
             target_os = "macos"
         ))]
         {
-            let (state, closed_rx) =
-                Self::with_live_device(&this, |dev| (dev.state.clone(), dev.closed_tx.subscribe()))?;
+            let state = self.state.clone();
+            let closed_rx = self.closed_tx.subscribe();
             let runtime = require_tokio_runtime("controlOut")?;
 
             if let Some(config_value) = parse_standard_set_configuration(&setup, request, data.len())? {
                 let config_guard;
                 let device = {
-                    let mut guard = Self::lock_state(&state)?;
+                    let mut guard = UsbDevice::lock_state(&state)?;
                     if *closed_rx.borrow() {
-                        return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                        return Err(UsbError::Closed("USB device is closed".to_owned()));
                     }
                     let open = guard
                         .as_mut()
@@ -1782,15 +1627,13 @@ impl UsbDevice {
                     if open.configuring {
                         return Err(UsbError::Busy(
                             "USB device configuration is already changing".to_owned(),
-                        )
-                        .into());
+                        ));
                     }
                     if !open.claimed_interfaces.is_empty() || !open.claiming_interfaces.is_empty() {
                         return Err(UsbError::Busy(
                             "cannot change USB configuration while interfaces are claimed or being claimed; release all interfaces first"
                                 .to_owned(),
-                        )
-                        .into());
+                        ));
                     }
                     open.configuring = true;
                     config_guard = ConfigGuard::new(state.clone());
@@ -1816,9 +1659,9 @@ impl UsbDevice {
             {
                 let claim_guard;
                 let interface = {
-                    let mut guard = Self::lock_state(&state)?;
+                    let mut guard = UsbDevice::lock_state(&state)?;
                     if *closed_rx.borrow() {
-                        return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                        return Err(UsbError::Closed("USB device is closed".to_owned()));
                     }
                     let open = guard
                         .as_mut()
@@ -1826,26 +1669,22 @@ impl UsbDevice {
                     if open.configuring {
                         return Err(UsbError::Busy(
                             "USB device configuration is currently changing".to_owned(),
-                        )
-                        .into());
+                        ));
                     }
                     if open.claiming_interfaces.contains(&iface_num) {
                         return Err(UsbError::Busy(format!(
                             "USB interface {iface_num} is currently busy with an interface state change"
-                        ))
-                        .into());
+                        )));
                     }
                     let Some(entry) = open.claimed_interfaces.get(&iface_num) else {
                         return Err(UsbError::NotFound(format!(
                             "USB interface {iface_num} must be claimed before SET_INTERFACE; call claimInterface first"
-                        ))
-                        .into());
+                        )));
                     };
                     if entry.in_flight.load(Ordering::Acquire) > 0 {
                         return Err(UsbError::Busy(format!(
                             "USB interface {iface_num} cannot change alternate setting while transfers are in flight"
-                        ))
-                        .into());
+                        )));
                     }
                     open.claiming_interfaces.insert(iface_num);
                     claim_guard = ClaimGuard::new(state.clone(), iface_num);
@@ -1883,16 +1722,15 @@ impl UsbDevice {
 
             if let Some(ep_addr) = parse_standard_clear_endpoint_halt(&setup, request, data.len())? {
                 let (lease, ep_guard) = {
-                    let guard = Self::lock_state(&state)?;
+                    let guard = UsbDevice::lock_state(&state)?;
                     if *closed_rx.borrow() {
-                        return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                        return Err(UsbError::Closed("USB device is closed".to_owned()));
                     }
-                    let open = Self::require_open_state(&guard)?;
+                    let open = UsbDevice::require_open_state(&guard)?;
                     if open.configuring {
                         return Err(UsbError::Busy(
                             "USB device configuration is currently changing".to_owned(),
-                        )
-                        .into());
+                        ));
                     }
                     let (iface_num, ep) = find_claimed_endpoint(
                         &open.claimed_interfaces,
@@ -1932,9 +1770,9 @@ impl UsbDevice {
             #[cfg(target_os = "windows")]
             {
                 let (lease, submitted) = {
-                    let guard = Self::lock_state(&state)?;
+                    let guard = UsbDevice::lock_state(&state)?;
                     if *closed_rx.borrow() || guard.is_none() {
-                        return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                        return Err(UsbError::Closed("USB device is closed".to_owned()));
                     }
                     let lease =
                         acquire_claimed_interface_for_control_locked(&guard, setup.recipient, setup.index)?;
@@ -1956,7 +1794,7 @@ impl UsbDevice {
             {
                 let mut closed_rx = closed_rx;
                 if *closed_rx.borrow() {
-                    return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                    return Err(UsbError::Closed("USB device is closed".to_owned()));
                 }
                 let handle = acquire_linux_control_handle(
                     &runtime,
@@ -1968,20 +1806,19 @@ impl UsbDevice {
                 )
                 .await?;
                 let submitted = {
-                    let guard = Self::lock_state(&state)?;
+                    let guard = UsbDevice::lock_state(&state)?;
                     if *closed_rx.borrow() || guard.is_none() {
                         drop(guard);
                         drop(handle);
-                        return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                        return Err(UsbError::Closed("USB device is closed".to_owned()));
                     }
-                    let open = Self::require_open_state(&guard)?;
+                    let open = UsbDevice::require_open_state(&guard)?;
                     if open.configuring {
                         drop(guard);
                         drop(handle);
                         return Err(UsbError::Busy(
                             "USB device configuration is currently changing".to_owned(),
-                        )
-                        .into());
+                        ));
                     }
                     handle.submit_control_out(control, DEFAULT_TRANSFER_TIMEOUT)
                 };
@@ -1997,16 +1834,15 @@ impl UsbDevice {
             #[cfg(any(target_os = "macos", target_os = "android"))]
             {
                 let (lease, submitted) = {
-                    let guard = Self::lock_state(&state)?;
+                    let guard = UsbDevice::lock_state(&state)?;
                     if *closed_rx.borrow() {
-                        return Err(UsbError::Closed("USB device is closed".to_owned()).into());
+                        return Err(UsbError::Closed("USB device is closed".to_owned()));
                     }
-                    let open = Self::require_open_state(&guard)?;
+                    let open = UsbDevice::require_open_state(&guard)?;
                     if open.configuring {
                         return Err(UsbError::Busy(
                             "USB device configuration is currently changing".to_owned(),
-                        )
-                        .into());
+                        ));
                     }
                     let lease = acquire_optional_claimed_interface_for_control_locked(
                         open,
@@ -2030,7 +1866,7 @@ impl UsbDevice {
     }
 
     /// Performs an inbound USB bulk transfer on a claimed interface endpoint.
-    pub async fn bulk_in(this: Instance<Self>, endpoint: u16, length: u32) -> Result<Vec<u8>, JsError> {
+    pub async fn bulk_in(&self, endpoint: u16, length: u32) -> Result<Vec<u8>, UsbError> {
         let ep_addr = validate_u8_range("endpoint", endpoint)?;
 
         #[cfg(not(any(
@@ -2040,12 +1876,10 @@ impl UsbDevice {
             target_os = "macos"
         )))]
         {
-            Self::with_live_device(&this, |_| ())?;
             let _ = (ep_addr, length);
             Err(UsbError::Unsupported(
                 "native USB endpoint transfers are not supported on this platform".to_owned(),
-            )
-            .into())
+            ))
         }
 
         #[cfg(any(
@@ -2056,8 +1890,8 @@ impl UsbDevice {
         ))]
         {
             let req_len = validate_in_transfer_length_range("bulkIn", length)?;
-            let (state, closed_rx) =
-                Self::with_live_device(&this, |dev| (dev.state.clone(), dev.closed_tx.subscribe()))?;
+            let state = self.state.clone();
+            let closed_rx = self.closed_tx.subscribe();
             let (runtime, timer) = create_transfer_timer("bulkIn", DEFAULT_TRANSFER_TIMEOUT)?;
             let lease =
                 acquire_claimed_interface_for_endpoint(&state, ep_addr, Direction::In, TransferType::Bulk)?;
@@ -2083,7 +1917,7 @@ impl UsbDevice {
     }
 
     /// Performs an outbound USB bulk transfer on a claimed interface endpoint.
-    pub async fn bulk_out(this: Instance<Self>, endpoint: u16, data: Vec<u8>) -> Result<u32, JsError> {
+    pub async fn bulk_out(&self, endpoint: u16, data: Vec<u8>) -> Result<u32, UsbError> {
         let ep_addr = validate_u8_range("endpoint", endpoint)?;
 
         #[cfg(not(any(
@@ -2093,12 +1927,10 @@ impl UsbDevice {
             target_os = "macos"
         )))]
         {
-            Self::with_live_device(&this, |_| ())?;
             let _ = (ep_addr, data);
             Err(UsbError::Unsupported(
                 "native USB endpoint transfers are not supported on this platform".to_owned(),
-            )
-            .into())
+            ))
         }
 
         #[cfg(any(
@@ -2109,8 +1941,8 @@ impl UsbDevice {
         ))]
         {
             let (buf, _requested_len) = build_out_buffer(data)?;
-            let (state, closed_rx) =
-                Self::with_live_device(&this, |dev| (dev.state.clone(), dev.closed_tx.subscribe()))?;
+            let state = self.state.clone();
+            let closed_rx = self.closed_tx.subscribe();
             let (runtime, timer) = create_transfer_timer("bulkOut", DEFAULT_TRANSFER_TIMEOUT)?;
             let lease =
                 acquire_claimed_interface_for_endpoint(&state, ep_addr, Direction::Out, TransferType::Bulk)?;
@@ -2129,12 +1961,12 @@ impl UsbDevice {
                 "USB bulkOut transfer timed out",
             )
             .await?;
-            Ok(bulk_out_actual_len(&completed)?)
+            bulk_out_actual_len(&completed)
         }
     }
 
     /// Performs an inbound USB interrupt transfer on a claimed interface endpoint.
-    pub async fn interrupt_in(this: Instance<Self>, endpoint: u16, length: u32) -> Result<Vec<u8>, JsError> {
+    pub async fn interrupt_in(&self, endpoint: u16, length: u32) -> Result<Vec<u8>, UsbError> {
         let ep_addr = validate_u8_range("endpoint", endpoint)?;
 
         #[cfg(not(any(
@@ -2144,12 +1976,10 @@ impl UsbDevice {
             target_os = "macos"
         )))]
         {
-            Self::with_live_device(&this, |_| ())?;
             let _ = (ep_addr, length);
             Err(UsbError::Unsupported(
                 "native USB endpoint transfers are not supported on this platform".to_owned(),
-            )
-            .into())
+            ))
         }
 
         #[cfg(any(
@@ -2160,8 +1990,8 @@ impl UsbDevice {
         ))]
         {
             let req_len = validate_in_transfer_length_range("interruptIn", length)?;
-            let (state, closed_rx) =
-                Self::with_live_device(&this, |dev| (dev.state.clone(), dev.closed_tx.subscribe()))?;
+            let state = self.state.clone();
+            let closed_rx = self.closed_tx.subscribe();
             let (runtime, timer) = create_transfer_timer("interruptIn", DEFAULT_TRANSFER_TIMEOUT)?;
             let lease = acquire_claimed_interface_for_endpoint(
                 &state,
@@ -2194,7 +2024,7 @@ impl UsbDevice {
     /// transfers, and releases claimed interfaces once active transfers complete.
     /// Already-submitted EP0 control transfers cannot be cancelled by `nusb` and finish or
     /// time out naturally while holding their lease.
-    pub fn close(&mut self) {
+    pub fn close(&self) {
         self.open.store(false, Ordering::Release);
         #[cfg(any(
             target_os = "linux",
@@ -2216,15 +2046,31 @@ impl UsbDevice {
     }
 
     /// Whether the USB device handle is still open.
-    #[getter]
     pub fn is_open(&self) -> bool {
         self.open.load(Ordering::Acquire)
     }
 
     /// Identifier string of the opened USB device.
-    #[getter]
-    pub fn id(&self) -> String {
-        self.device_id.clone()
+    pub fn id(&self) -> &str {
+        &self.device_id
+    }
+}
+
+/// Lists USB devices currently attached to the host OS.
+pub async fn list_devices() -> Result<Vec<UsbDeviceInfo>, UsbError> {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    {
+        #[cfg(target_os = "windows")]
+        let _ = require_tokio_runtime("listDevices")?;
+        let devices = nusb::list_devices().await.map_err(UsbError::from)?;
+        Ok(devices.map(|d| convert_device_info(&d)).collect())
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        Err(UsbError::Unsupported(
+            "USB device enumeration is not supported on this platform".to_owned(),
+        ))
     }
 }
 
@@ -3173,13 +3019,9 @@ fn merge_initial_seen_devices<Id: Eq + std::hash::Hash>(
 }
 
 /// Spawns a hotplug watcher returning a `Send` receiver of [`UsbHotplugEvent`] and a shutdown flag.
-///
-/// Used both by [`Usb::watch_devices`] and integration tests.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-pub fn start_hotplug_stream(
-    sys: &System,
-) -> Result<(mpsc::UnboundedReceiver<UsbHotplugEvent>, Arc<AtomicBool>), UsbError> {
-    authorize_usb_access(sys, "usb:watch")?;
+pub fn start_hotplug_stream() -> Result<(mpsc::UnboundedReceiver<UsbHotplugEvent>, Arc<AtomicBool>), UsbError>
+{
     // Snapshot existing ordinary devices AND Linux root hubs BEFORE registering the watch so any
     // device or root hub removed in the window between `watch_devices()` and the post-watch scan
     // retains its pre-watch identity (for ordinary devices) or remains suppressed (for root hubs).
@@ -3206,7 +3048,7 @@ pub fn start_hotplug_stream(
     let mut state = HotplugState::new(seen, ignored);
 
     std::thread::Builder::new()
-        .name("nsh-usb-hotplug".to_owned())
+        .name("libusb-rs-hotplug".to_owned())
         .spawn(move || {
             let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                 return;
@@ -3253,10 +3095,8 @@ pub fn start_hotplug_stream(
 /// On platforms where `nusb` does not provide hotplug watching (such as Android), returns
 /// [`UsbError::Unsupported`].
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-pub fn start_hotplug_stream(
-    sys: &System,
-) -> Result<(mpsc::UnboundedReceiver<UsbHotplugEvent>, Arc<AtomicBool>), UsbError> {
-    authorize_usb_access(sys, "usb:watch")?;
+pub fn start_hotplug_stream() -> Result<(mpsc::UnboundedReceiver<UsbHotplugEvent>, Arc<AtomicBool>), UsbError>
+{
     Err(UsbError::Unsupported(
         "USB hotplug watching is not supported on this platform".to_owned(),
     ))
@@ -3266,289 +3106,6 @@ pub fn start_hotplug_stream(
 async fn futures_next(watch: &mut nusb::hotplug::HotplugWatch) -> Option<HotplugEvent> {
     use futures_core::Stream as _;
     std::future::poll_fn(|cx| Pin::new(&mut *watch).poll_next(cx)).await
-}
-
-/// Callback argument wrapper that checks the watcher stop flag when NSH converts
-/// arguments for a queued JS call, suppressing delivery if `stop()` ran earlier in the batch.
-#[doc(hidden)]
-pub struct StoppableHotplugEvent {
-    event: UsbHotplugEvent,
-    stop_flag: Arc<AtomicBool>,
-}
-
-impl StoppableHotplugEvent {
-    fn new(event: UsbHotplugEvent, stop_flag: Arc<AtomicBool>) -> Self {
-        Self { event, stop_flag }
-    }
-}
-
-impl CallbackArgs for StoppableHotplugEvent {
-    const ARITY: usize = <UsbHotplugEvent as CallbackArgs>::ARITY;
-
-    fn ts_params(types: &mut TsTypes, names: &[&str]) -> String {
-        <UsbHotplugEvent as CallbackArgs>::ts_params(types, names)
-    }
-
-    fn into_js_args<'a>(self, host: &'a dyn JsHost) -> Result<Vec<JsOwned<'a>>, PropError> {
-        if self.stop_flag.load(Ordering::Acquire) {
-            return Err(PropError("hotplug watcher stopped".to_owned()));
-        }
-        self.event.into_js_args(host)
-    }
-
-    fn classes(out: &mut Vec<&'static ClassDef>) {
-        <UsbHotplugEvent as CallbackArgs>::classes(out);
-    }
-}
-
-async fn run_hotplug_loop<F>(
-    mut rx: mpsc::UnboundedReceiver<UsbHotplugEvent>,
-    stop_flag: Arc<AtomicBool>,
-    mut deliver: F,
-) where
-    F: FnMut(UsbHotplugEvent),
-{
-    while !stop_flag.load(Ordering::Acquire) {
-        let Some(event) = rx.recv().await else {
-            break;
-        };
-        if stop_flag.load(Ordering::Acquire) {
-            break;
-        }
-        deliver(event);
-    }
-}
-
-/// Pure-Rust USB discovery, hotplug, and descriptor module exported to NSH JS/TSX.
-#[module]
-#[derive(Default)]
-#[non_exhaustive]
-pub struct Usb;
-
-#[module]
-impl Usb {
-    /// Lists USB devices currently attached to the host OS.
-    pub async fn list_devices(sys: System) -> Result<Vec<UsbDeviceInfo>, JsError> {
-        authorize_usb_access(&sys, "usb:list")?;
-
-        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        {
-            #[cfg(target_os = "windows")]
-            let _ = require_tokio_runtime("listDevices")?;
-            let devices = nusb::list_devices().await.map_err(UsbError::from)?;
-            Ok(devices.map(|d| convert_device_info(&d)).collect())
-        }
-
-        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-        {
-            Err(
-                UsbError::Unsupported("USB device enumeration is not supported on this platform".to_owned())
-                    .into(),
-            )
-        }
-    }
-
-    /// Watches USB device hotplug connect/disconnect events until the returned stop function is called.
-    pub fn watch_devices(
-        listener: Callback<StoppableHotplugEvent>,
-        cx: CallCx<'_>,
-        sys: System,
-    ) -> Result<Stop, JsError> {
-        let (rx, stop_flag) = start_hotplug_stream(&sys)?;
-        let loop_stop = stop_flag.clone();
-        let deliver_stop = stop_flag.clone();
-        let task_slot: Rc<RefCell<Option<Spawned<()>>>> = Rc::new(RefCell::new(None));
-        let setup_slot = task_slot.clone();
-
-        // Only run setup inside `CallCx::start` and spawn the long-lived listener loop via
-        // `nsh_core::element::spawn` so `EngineControl::flush` can observe idle while watching.
-        cx.start(async move {
-            if loop_stop.load(Ordering::Acquire) {
-                return;
-            }
-            let spawned = spawn(run_hotplug_loop(rx, loop_stop, move |event| {
-                listener.post(StoppableHotplugEvent::new(event, deliver_stop.clone()));
-            }));
-            *setup_slot.borrow_mut() = Some(spawned);
-        });
-
-        Ok(Stop::new(move || {
-            stop_flag.store(true, Ordering::Release);
-            if let Some(spawned) = task_slot.borrow_mut().take() {
-                spawned.cancel();
-            }
-        }))
-    }
-
-    /// Decodes raw binary USB configuration descriptor bytes into a [`UsbConfigDescriptor`]
-    /// using default USB 2.0 scaling (`2 mA` units for `bMaxPower`).
-    pub fn parse_config_descriptor(bytes: Vec<u8>) -> Result<UsbConfigDescriptor, JsError> {
-        parse_config_descriptor(&bytes).map_err(Into::into)
-    }
-
-    /// Decodes raw binary USB configuration descriptor bytes using `usb_version` (`bcdUSB`, e.g.
-    /// `0x0200` for USB 2.0 `2 mA` units or `0x0310` for USB 3.x `8 mA` units).
-    pub fn parse_config_descriptor_with_usb_version(
-        bytes: Vec<u8>,
-        usb_version: u16,
-    ) -> Result<UsbConfigDescriptor, JsError> {
-        parse_config_descriptor_with_usb_version(&bytes, usb_version).map_err(Into::into)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nsh_core::element::codes;
-
-    use super::*;
-
-    fn sample_event(id: &str) -> UsbHotplugEvent {
-        UsbHotplugEvent {
-            kind: "connected".to_owned(),
-            device: UsbDeviceInfo {
-                id: id.to_owned(),
-                bus_number: 1,
-                device_address: 2,
-                vendor_id: 0x1d6b,
-                product_id: 0x0003,
-                device_class: 9,
-                device_subclass: 0,
-                device_protocol: 3,
-                manufacturer: None,
-                product: None,
-                serial_number: None,
-                speed: Some("super".to_owned()),
-            },
-        }
-    }
-
-    pub(super) fn closed_usb_device() -> UsbDevice {
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "windows",
-            target_os = "macos"
-        ))]
-        {
-            let (closed_tx, _closed_rx) = watch::channel(true);
-            UsbDevice {
-                state: Arc::new(Mutex::new(None)),
-                open: Arc::new(AtomicBool::new(false)),
-                closed_tx,
-                device_id: "closed-device".to_owned(),
-            }
-        }
-        #[cfg(not(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "windows",
-            target_os = "macos"
-        )))]
-        {
-            UsbDevice {
-                open: Arc::new(AtomicBool::new(false)),
-                device_id: "closed-device".to_owned(),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn disposed_instance_rejects_all_async_methods_without_panicking() {
-        let inst = Instance::new(closed_usb_device());
-        let setup = UsbControlRequest::new(UsbControlType::Vendor, UsbRecipient::Device, 0x01, 0, 0);
-
-        // Queue all 6 async method futures before polling, then dispose the Instance before
-        // any of them poll `this.with(...)`. Every future must return ERR_USB_CLOSED, never panic.
-        let f_claim = UsbDevice::claim_interface(inst.clone(), 0);
-        let f_ctrl_in = UsbDevice::control_in(inst.clone(), setup.clone(), 8);
-        let f_ctrl_out = UsbDevice::control_out(inst.clone(), setup, vec![1, 2, 3]);
-        let f_bulk_in = UsbDevice::bulk_in(inst.clone(), 0x81, 64);
-        let f_bulk_out = UsbDevice::bulk_out(inst.clone(), 0x02, vec![1, 2, 3]);
-        let f_intr_in = UsbDevice::interrupt_in(inst.clone(), 0x83, 8);
-
-        inst.dispose();
-        assert!(inst.is_disposed());
-
-        assert_eq!(
-            f_claim.await.expect_err("disposed claim_interface").code(),
-            Some("ERR_USB_CLOSED")
-        );
-        assert_eq!(f_ctrl_in.await.expect_err("disposed control_in").code(), Some("ERR_USB_CLOSED"));
-        assert_eq!(
-            f_ctrl_out.await.expect_err("disposed control_out").code(),
-            Some("ERR_USB_CLOSED")
-        );
-        assert_eq!(f_bulk_in.await.expect_err("disposed bulk_in").code(), Some("ERR_USB_CLOSED"));
-        assert_eq!(f_bulk_out.await.expect_err("disposed bulk_out").code(), Some("ERR_USB_CLOSED"));
-        assert_eq!(
-            f_intr_in.await.expect_err("disposed interrupt_in").code(),
-            Some("ERR_USB_CLOSED")
-        );
-    }
-
-    #[tokio::test]
-    async fn hotplug_loop_delivers_in_order_suppresses_after_stop_and_never_blocks_on_async_listener() {
-        let (tx, rx) = mpsc::unbounded_channel();
-        tx.send(sample_event("dev-1")).expect("queue event 1");
-        tx.send(sample_event("dev-2")).expect("queue event 2");
-        drop(tx);
-
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stop_in_cb = stop_flag.clone();
-        let mut delivered = Vec::new();
-        run_hotplug_loop(rx, stop_flag, |event| {
-            delivered.push(event.device.id);
-            stop_in_cb.store(true, Ordering::Release);
-        })
-        .await;
-        assert_eq!(delivered, vec!["dev-1".to_owned()]);
-
-        // Non-blocking post semantics: a connect listener that starts an async task waiting on
-        // the disconnect event MUST NOT block delivery of the disconnect event.
-        let (tx, rx) = mpsc::unbounded_channel();
-        let mut conn_ev = sample_event("dev-1");
-        conn_ev.kind = "connected".to_owned();
-        let mut disc_ev = sample_event("dev-1");
-        disc_ev.kind = "disconnected".to_owned();
-        tx.send(conn_ev).expect("queue connected");
-        tx.send(disc_ev).expect("queue disconnected");
-        drop(tx);
-
-        let (disc_tx, disc_rx) = tokio::sync::oneshot::channel::<String>();
-        let mut disc_tx_slot = Some(disc_tx);
-        let mut disc_rx_slot = Some(disc_rx);
-        let mut listener_task = None;
-        let mut delivered_kinds = Vec::new();
-
-        run_hotplug_loop(rx, Arc::new(AtomicBool::new(false)), |event| {
-            delivered_kinds.push(event.kind.clone());
-            if event.kind == "connected" {
-                let pending_rx = disc_rx_slot.take().expect("disconnect waiter");
-                listener_task = Some(tokio::spawn(async move { pending_rx.await.expect("resolved") }));
-            } else if event.kind == "disconnected"
-                && let Some(sender) = disc_tx_slot.take()
-            {
-                let _ = sender.send(event.device.id);
-            }
-        })
-        .await;
-
-        assert_eq!(delivered_kinds, vec!["connected".to_owned(), "disconnected".to_owned()]);
-        let resolved_id = listener_task
-            .expect("connect listener spawned async work")
-            .await
-            .expect("connect listener async work completed once disconnect arrived");
-        assert_eq!(resolved_id, "dev-1");
-    }
-
-    #[test]
-    fn busy_and_unsupported_errors_map_to_stable_js_error_codes() {
-        let busy: JsError = UsbError::Busy("interface busy".to_owned()).into();
-        assert_eq!(busy.code(), Some("EBUSY"));
-
-        let unsupported: JsError = UsbError::Unsupported("not supported".to_owned()).into();
-        assert_eq!(unsupported.code(), Some(codes::UNAVAILABLE));
-    }
 }
 
 #[cfg(all(
@@ -3561,56 +3118,65 @@ mod tests {
     )
 ))]
 mod native_tests {
-    use super::tests::closed_usb_device;
+    fn closed_usb_device() -> UsbDevice {
+        let (closed_tx, _closed_rx) = watch::channel(true);
+        UsbDevice {
+            handle: UsbDeviceHandle {
+                state: Arc::new(Mutex::new(None)),
+                open: Arc::new(AtomicBool::new(false)),
+                closed_tx,
+                device_id: Arc::from("closed-device"),
+            },
+        }
+    }
+
     use super::*;
 
     #[tokio::test]
     async fn control_out_rejects_payload_exceeding_u16_max_without_panicking() {
         let setup = UsbControlRequest::new(UsbControlType::Vendor, UsbRecipient::Device, 0x01, 0, 0);
 
-        let too_large = UsbDevice::control_out(
-            Instance::new(closed_usb_device()),
-            setup.clone(),
-            vec![0u8; usize::from(u16::MAX) + 1],
-        )
-        .await
-        .expect_err("65536-byte controlOut must fail length validation");
-        assert_eq!(too_large.code(), Some("EINVAL"));
+        let too_large = closed_usb_device()
+            .control_out(setup.clone(), vec![0u8; usize::from(u16::MAX) + 1])
+            .await
+            .expect_err("65536-byte controlOut must fail length validation");
+        assert!(matches!(too_large, UsbError::Range(_)));
 
-        let max_valid = UsbDevice::control_out(
-            Instance::new(closed_usb_device()),
-            setup.clone(),
-            vec![0u8; usize::from(u16::MAX)],
-        )
-        .await
-        .expect_err("closed device fails only after passing length validation");
-        assert_eq!(max_valid.code(), Some("ERR_USB_CLOSED"));
+        let max_valid = closed_usb_device()
+            .control_out(setup.clone(), vec![0u8; usize::from(u16::MAX)])
+            .await
+            .expect_err("closed device fails only after passing length validation");
+        assert!(matches!(max_valid, UsbError::Closed(_)));
 
-        let zero_len = UsbDevice::control_out(Instance::new(closed_usb_device()), setup, Vec::new())
+        let zero_len = closed_usb_device()
+            .control_out(setup, Vec::new())
             .await
             .expect_err("zero-length controlOut passes length validation and fails on closed state");
-        assert_eq!(zero_len.code(), Some("ERR_USB_CLOSED"));
+        assert!(matches!(zero_len, UsbError::Closed(_)));
     }
 
     #[tokio::test]
     async fn bulk_and_interrupt_in_reject_zero_and_oversized_lengths_before_allocation() {
         for bad_len in [0u32, 0x8000_0000, 0xffff_ffc0] {
-            let bulk_err = UsbDevice::bulk_in(Instance::new(closed_usb_device()), 0x81, bad_len)
+            let bulk_err = closed_usb_device()
+                .bulk_in(0x81, bad_len)
                 .await
                 .expect_err("invalid bulkIn length must be rejected");
-            assert_eq!(bulk_err.code(), Some("EINVAL"));
+            assert!(matches!(bulk_err, UsbError::Range(_)));
 
-            let intr_err = UsbDevice::interrupt_in(Instance::new(closed_usb_device()), 0x81, bad_len)
+            let intr_err = closed_usb_device()
+                .interrupt_in(0x81, bad_len)
                 .await
                 .expect_err("invalid interruptIn length must be rejected");
-            assert_eq!(intr_err.code(), Some("EINVAL"));
+            assert!(matches!(intr_err, UsbError::Range(_)));
         }
 
         // Valid length passes range check and hits closed device state.
-        let valid_len_err = UsbDevice::bulk_in(Instance::new(closed_usb_device()), 0x81, 64)
+        let valid_len_err = closed_usb_device()
+            .bulk_in(0x81, 64)
             .await
             .expect_err("closed device fails after passing length range validation");
-        assert_eq!(valid_len_err.code(), Some("ERR_USB_CLOSED"));
+        assert!(matches!(valid_len_err, UsbError::Closed(_)));
     }
 
     #[test]
@@ -3618,12 +3184,10 @@ mod native_tests {
         let zero_mps = validate_in_transfer_alignment("bulkIn", 64, 0)
             .expect_err("wMaxPacketSize == 0 must be rejected before nusb::Endpoint::submit");
         assert!(matches!(zero_mps, UsbError::InvalidInput(_)));
-        assert_eq!(JsError::from(zero_mps).code(), Some("EINVAL"));
 
         let misaligned =
             validate_in_transfer_alignment("bulkIn", 65, 64).expect_err("misaligned length must be rejected");
         assert!(matches!(misaligned, UsbError::Range(_)));
-        assert_eq!(JsError::from(misaligned).code(), Some("EINVAL"));
 
         for mps in [8usize, 64, 512, 1024] {
             validate_in_transfer_alignment("bulkIn", mps, mps).expect("exact multiple must pass");
@@ -3642,7 +3206,6 @@ mod native_tests {
         )
         .expect_err("direction mismatch must fail");
         assert!(matches!(dir_mismatch, UsbError::InvalidInput(_)));
-        assert_eq!(JsError::from(dir_mismatch).code(), Some("EINVAL"));
 
         let type_mismatch = validate_endpoint_match(
             0x81,
@@ -3653,7 +3216,6 @@ mod native_tests {
         )
         .expect_err("transfer type mismatch must fail");
         assert!(matches!(type_mismatch, UsbError::InvalidInput(_)));
-        assert_eq!(JsError::from(type_mismatch).code(), Some("EINVAL"));
 
         validate_endpoint_match(0x81, Direction::In, TransferType::Bulk, Direction::In, TransferType::Bulk)
             .expect("matching direction and transfer type succeeds");
@@ -4034,7 +3596,6 @@ mod native_tests {
         )
         .expect_err("cancelled transfer on close maps to Closed");
         assert!(matches!(err_close, UsbError::Closed(_)));
-        assert_eq!(JsError::from(err_close).code(), Some("ERR_USB_CLOSED"));
 
         let cancelled_timeout = nusb::transfer::Completion {
             buffer: Buffer::from(vec![0u8; 4]),
@@ -4047,7 +3608,6 @@ mod native_tests {
         )
         .expect_err("cancelled transfer on timeout maps to TimedOut");
         assert!(matches!(err_timeout, UsbError::TimedOut(_)));
-        assert_eq!(JsError::from(err_timeout).code(), Some(nsh_core::element::codes::TIMED_OUT));
 
         let stalled = nusb::transfer::Completion {
             buffer: Buffer::from(vec![0u8; 4]),
@@ -4252,23 +3812,6 @@ mod native_tests {
     }
 
     #[test]
-    fn raw_os_io_error_codes_map_to_stable_js_error_codes() {
-        #[cfg(target_os = "linux")]
-        {
-            let eacces: JsError = UsbError::Io(std::io::Error::from_raw_os_error(13)).into();
-            assert_eq!(eacces.code(), Some("EACCES"));
-            let ebusy: JsError = UsbError::Io(std::io::Error::from_raw_os_error(16)).into();
-            assert_eq!(ebusy.code(), Some("EBUSY"));
-        }
-        #[cfg(target_os = "windows")]
-        {
-            // Win32 ERROR_ACCESS_DENIED (5) -> EACCES in nsh-core.
-            let eacces: JsError = UsbError::Io(std::io::Error::from_raw_os_error(5)).into();
-            assert_eq!(eacces.code(), Some("EACCES"));
-        }
-    }
-
-    #[test]
     fn windows_bus_number_map_assigns_consistent_nonzero_numbers_for_controller_paths() {
         let mut map = WindowsBusNumberMap::default();
         let bus_a = "PCIROOT(0)#PCI(0201)#PCI(0000)#USBROOT(1)";
@@ -4360,21 +3903,18 @@ mod native_tests {
         let non_empty = parse_standard_set_configuration(&valid_cfg1, 9, 1)
             .expect_err("SET_CONFIGURATION with non-empty payload must fail");
         assert!(matches!(non_empty, UsbError::InvalidInput(_)));
-        assert_eq!(JsError::from(non_empty).code(), Some("EINVAL"));
 
         // Non-zero index rejected with InvalidInput (EINVAL).
         let bad_index = UsbControlRequest::new(UsbControlType::Standard, UsbRecipient::Device, 9, 1, 1);
         let err_idx = parse_standard_set_configuration(&bad_index, 9, 0)
             .expect_err("SET_CONFIGURATION with non-zero index must fail");
         assert!(matches!(err_idx, UsbError::InvalidInput(_)));
-        assert_eq!(JsError::from(err_idx).code(), Some("EINVAL"));
 
         // Out-of-range configuration value (> 255) rejected with Range (EINVAL).
         let bad_val = UsbControlRequest::new(UsbControlType::Standard, UsbRecipient::Device, 9, 256, 0);
         let err_val = parse_standard_set_configuration(&bad_val, 9, 0)
             .expect_err("SET_CONFIGURATION with value > 255 must fail");
         assert!(matches!(err_val, UsbError::Range(_)));
-        assert_eq!(JsError::from(err_val).code(), Some("EINVAL"));
 
         // Non-SET_CONFIGURATION requests pass through as None.
         let vendor = UsbControlRequest::new(UsbControlType::Vendor, UsbRecipient::Device, 9, 1, 0);
@@ -4392,7 +3932,6 @@ mod native_tests {
         let non_empty = parse_standard_set_interface(&valid, 11, 1)
             .expect_err("SET_INTERFACE with non-empty payload must fail");
         assert!(matches!(non_empty, UsbError::InvalidInput(_)));
-        assert_eq!(JsError::from(non_empty).code(), Some("EINVAL"));
 
         // Non-SET_INTERFACE requests pass through as None.
         let get_iface = UsbControlRequest::new(UsbControlType::Standard, UsbRecipient::Interface, 10, 0, 1);
@@ -4419,14 +3958,12 @@ mod native_tests {
         let non_empty = parse_standard_clear_endpoint_halt(&clear_in, 1, 1)
             .expect_err("CLEAR_FEATURE(ENDPOINT_HALT) with non-empty payload must fail");
         assert!(matches!(non_empty, UsbError::InvalidInput(_)));
-        assert_eq!(JsError::from(non_empty).code(), Some("EINVAL"));
 
         // Endpoint index > 255 rejected with Range (EINVAL).
         let bad_idx = UsbControlRequest::new(UsbControlType::Standard, UsbRecipient::Endpoint, 1, 0, 0x0181);
         let err_idx = parse_standard_clear_endpoint_halt(&bad_idx, 1, 0)
             .expect_err("CLEAR_FEATURE(ENDPOINT_HALT) with index > 255 must fail");
         assert!(matches!(err_idx, UsbError::Range(_)));
-        assert_eq!(JsError::from(err_idx).code(), Some("EINVAL"));
 
         // Other features, types, or recipients pass through as None.
         let other_feature =
@@ -4505,7 +4042,6 @@ mod native_tests {
         ))
         .expect_err("TransferError::Disconnected must fail open verification");
         assert!(matches!(disconnected, UsbError::Closed(_)));
-        assert_eq!(JsError::from(disconnected).code(), Some("ERR_USB_CLOSED"));
 
         // Non-disconnect errors (e.g. Stall / InvalidDescriptor) keep fallback compatibility.
         check_descriptor_probe_error(nusb::GetDescriptorError::Transfer(
@@ -4585,46 +4121,37 @@ mod native_tests {
         let set_iface = UsbControlRequest::new(UsbControlType::Standard, UsbRecipient::Interface, 11, 1, 0);
         let vendor = UsbControlRequest::new(UsbControlType::Vendor, UsbRecipient::Device, 0x20, 0, 0);
 
-        let err_claim = poll_once_ready(UsbDevice::claim_interface(Instance::new(closed_usb_device()), 0))
+        let err_claim = poll_once_ready(closed_usb_device().claim_interface(0))
             .expect_err("claimInterface outside Tokio runtime must fail cleanly");
-        assert_ne!(err_claim.code(), Some("ERR_USB_CLOSED"));
+        assert!(matches!(err_claim, UsbError::Io(_)));
 
-        let err_set_cfg =
-            poll_once_ready(UsbDevice::control_out(Instance::new(closed_usb_device()), set_cfg, Vec::new()))
-                .expect_err("SET_CONFIGURATION outside Tokio runtime must fail cleanly");
-        assert_ne!(err_set_cfg.code(), Some("ERR_USB_CLOSED"));
+        let err_set_cfg = poll_once_ready(closed_usb_device().control_out(set_cfg, Vec::new()))
+            .expect_err("SET_CONFIGURATION outside Tokio runtime must fail cleanly");
+        assert!(matches!(err_set_cfg, UsbError::Io(_)));
 
-        let err_set_iface = poll_once_ready(UsbDevice::control_out(
-            Instance::new(closed_usb_device()),
-            set_iface,
-            Vec::new(),
-        ))
-        .expect_err("SET_INTERFACE outside Tokio runtime must fail cleanly");
-        assert_ne!(err_set_iface.code(), Some("ERR_USB_CLOSED"));
+        let err_set_iface = poll_once_ready(closed_usb_device().control_out(set_iface, Vec::new()))
+            .expect_err("SET_INTERFACE outside Tokio runtime must fail cleanly");
+        assert!(matches!(err_set_iface, UsbError::Io(_)));
 
-        let err_ctrl_in =
-            poll_once_ready(UsbDevice::control_in(Instance::new(closed_usb_device()), vendor.clone(), 8))
-                .expect_err("controlIn outside Tokio runtime must fail cleanly");
-        assert_ne!(err_ctrl_in.code(), Some("ERR_USB_CLOSED"));
+        let err_ctrl_in = poll_once_ready(closed_usb_device().control_in(vendor.clone(), 8))
+            .expect_err("controlIn outside Tokio runtime must fail cleanly");
+        assert!(matches!(err_ctrl_in, UsbError::Io(_)));
 
-        let err_ctrl_out =
-            poll_once_ready(UsbDevice::control_out(Instance::new(closed_usb_device()), vendor, vec![1, 2]))
-                .expect_err("controlOut outside Tokio runtime must fail cleanly");
-        assert_ne!(err_ctrl_out.code(), Some("ERR_USB_CLOSED"));
+        let err_ctrl_out = poll_once_ready(closed_usb_device().control_out(vendor, vec![1, 2]))
+            .expect_err("controlOut outside Tokio runtime must fail cleanly");
+        assert!(matches!(err_ctrl_out, UsbError::Io(_)));
 
-        let err_bulk_in = poll_once_ready(UsbDevice::bulk_in(Instance::new(closed_usb_device()), 0x81, 64))
+        let err_bulk_in = poll_once_ready(closed_usb_device().bulk_in(0x81, 64))
             .expect_err("bulkIn outside Tokio runtime must fail cleanly");
-        assert_ne!(err_bulk_in.code(), Some("ERR_USB_CLOSED"));
+        assert!(matches!(err_bulk_in, UsbError::Io(_)));
 
-        let err_bulk_out =
-            poll_once_ready(UsbDevice::bulk_out(Instance::new(closed_usb_device()), 0x02, vec![1]))
-                .expect_err("bulkOut outside Tokio runtime must fail cleanly");
-        assert_ne!(err_bulk_out.code(), Some("ERR_USB_CLOSED"));
+        let err_bulk_out = poll_once_ready(closed_usb_device().bulk_out(0x02, vec![1]))
+            .expect_err("bulkOut outside Tokio runtime must fail cleanly");
+        assert!(matches!(err_bulk_out, UsbError::Io(_)));
 
-        let err_intr_in =
-            poll_once_ready(UsbDevice::interrupt_in(Instance::new(closed_usb_device()), 0x83, 8))
-                .expect_err("interruptIn outside Tokio runtime must fail cleanly");
-        assert_ne!(err_intr_in.code(), Some("ERR_USB_CLOSED"));
+        let err_intr_in = poll_once_ready(closed_usb_device().interrupt_in(0x83, 8))
+            .expect_err("interruptIn outside Tokio runtime must fail cleanly");
+        assert!(matches!(err_intr_in, UsbError::Io(_)));
     }
 
     #[test]
@@ -4637,22 +4164,24 @@ mod native_tests {
             let timer_err = create_transfer_timer("bulkOut", DEFAULT_TRANSFER_TIMEOUT)
                 .expect_err("time driver disabled must fail timer pre-check");
             assert!(matches!(timer_err, UsbError::Io(_)));
-            assert_ne!(JsError::from(timer_err).code(), Some("ERR_USB_CLOSED"));
 
-            let bulk_in_err = UsbDevice::bulk_in(Instance::new(closed_usb_device()), 0x81, 64)
+            let bulk_in_err = closed_usb_device()
+                .bulk_in(0x81, 64)
                 .await
                 .expect_err("bulkIn without time driver must return runtime error, not ERR_USB_CLOSED");
-            assert_ne!(bulk_in_err.code(), Some("ERR_USB_CLOSED"));
+            assert!(matches!(bulk_in_err, UsbError::Io(_)));
 
-            let bulk_out_err = UsbDevice::bulk_out(Instance::new(closed_usb_device()), 0x02, vec![1, 2, 3])
+            let bulk_out_err = closed_usb_device()
+                .bulk_out(0x02, vec![1, 2, 3])
                 .await
                 .expect_err("bulkOut without time driver must return runtime error, not ERR_USB_CLOSED");
-            assert_ne!(bulk_out_err.code(), Some("ERR_USB_CLOSED"));
+            assert!(matches!(bulk_out_err, UsbError::Io(_)));
 
-            let intr_in_err = UsbDevice::interrupt_in(Instance::new(closed_usb_device()), 0x83, 8)
+            let intr_in_err = closed_usb_device()
+                .interrupt_in(0x83, 8)
                 .await
                 .expect_err("interruptIn without time driver must return runtime error, not ERR_USB_CLOSED");
-            assert_ne!(intr_in_err.code(), Some("ERR_USB_CLOSED"));
+            assert!(matches!(intr_in_err, UsbError::Io(_)));
         });
 
         let rt_with_time = tokio::runtime::Builder::new_current_thread()
@@ -4686,7 +4215,6 @@ mod native_tests {
         .await
         .expect_err("panicking control task must return error");
         assert!(matches!(ctrl_err, UsbError::Io(_)));
-        assert_ne!(JsError::from(ctrl_err).code(), Some("ERR_USB_CLOSED"));
 
         let state: Arc<Mutex<Option<OpenUsbState>>> = Arc::new(Mutex::new(None));
         let claim_guard = ClaimGuard::new(state, 0);
@@ -4705,7 +4233,6 @@ mod native_tests {
             panic!("panicking claim task must return error");
         };
         assert!(matches!(claim_err, UsbError::Io(_)));
-        assert_ne!(JsError::from(claim_err).code(), Some("ERR_USB_CLOSED"));
     }
 
     #[test]
@@ -4951,7 +4478,6 @@ mod native_tests {
         });
         let err = err.expect_err("queued blocking control op after close must fail");
         assert!(matches!(err, UsbError::Closed(_)));
-        assert_eq!(JsError::from(err).code(), Some("ERR_USB_CLOSED"));
         assert!(
             !executed_after_close.load(Ordering::Acquire),
             "queued blocking control op must NOT execute after close()"
@@ -5165,7 +4691,6 @@ mod native_tests {
         let busy_err = find_claimed_endpoint(&claimed, &claiming, 0x81, Vec::as_slice)
             .expect_err("endpoint belonging to switching interface must fail with EBUSY");
         assert!(matches!(busy_err, UsbError::Busy(_)));
-        assert_eq!(JsError::from(busy_err).code(), Some("EBUSY"));
 
         // Endpoint on another claimed interface (interface 1) succeeds without touching interface 0.
         let (iface, ep) = find_claimed_endpoint(&claimed, &claiming, 0x83, Vec::as_slice)
@@ -5180,7 +4705,6 @@ mod native_tests {
         let old_ep_err = find_claimed_endpoint(&claimed, &claiming, 0x81, Vec::as_slice)
             .expect_err("old alt-setting endpoint 0x81 must return ENOENT after switch");
         assert!(matches!(old_ep_err, UsbError::NotFound(_)));
-        assert_eq!(JsError::from(old_ep_err).code(), Some("ENOENT"));
 
         let (new_iface, new_ep) = find_claimed_endpoint(&claimed, &claiming, 0x82, Vec::as_slice)
             .expect("new alt-setting endpoint 0x82 must resolve after switch");

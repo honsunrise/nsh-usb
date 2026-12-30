@@ -1,7 +1,9 @@
 //! Pure-Rust USB 2.0 / 3.0 binary descriptor parser (Device, Configuration, Interface, Endpoint).
 
+use serde::{Deserialize, Serialize};
+
 use crate::error::UsbError;
-use crate::nsh_api::{UsbConfigDescriptor, UsbDirection, UsbEndpointInfo, UsbInterfaceInfo, UsbTransferType};
+use crate::types::{UsbConfigDescriptor, UsbDirection, UsbEndpointInfo, UsbInterfaceInfo, UsbTransferType};
 
 const DESC_TYPE_DEVICE: u8 = 0x01;
 const DESC_TYPE_CONFIGURATION: u8 = 0x02;
@@ -9,7 +11,7 @@ const DESC_TYPE_INTERFACE: u8 = 0x04;
 const DESC_TYPE_ENDPOINT: u8 = 0x05;
 
 /// Parsed USB Device Descriptor header (`bDescriptorType = 0x01`, 18 bytes).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedDeviceDescriptor {
     /// USB specification release (`bcdUSB`, e.g. `0x0200` or `0x0300`).
     pub usb_version: u16,

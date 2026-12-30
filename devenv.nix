@@ -28,7 +28,12 @@
     cd "$DEVENV_ROOT"
     taplo format --check
     cargo fmt --all -- --check
-    cargo clippy --locked --all-targets -- -D warnings
-    cargo test --locked
+    cargo clippy --workspace --all-targets -- -D warnings
+    cargo clippy -p libusb-rs --no-default-features --all-targets -- -D warnings
+    cargo clippy -p nsh-usb --no-default-features --all-targets -- -D warnings
+    cargo test --workspace
+    cargo test -p libusb-rs --no-default-features
+    cargo test -p nsh-usb --no-default-features
+    RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
   '';
 }

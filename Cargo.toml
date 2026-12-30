@@ -1,32 +1,48 @@
-[package]
-name = "nsh-usb"
-version = "0.1.0"
+[workspace]
+members = [".", "crates/nsh-usb"]
+resolver = "3"
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
-description = "Cross-platform pure-Rust USB enumeration, descriptor parsing, hotplug, and transfers for Native Shell"
-homepage = "https://github.com/honsunrise/nsh-usb"
-repository = "https://github.com/honsunrise/nsh-usb"
-keywords = ["nsh", "nshm", "usb", "nusb", "hardware"]
+homepage = "https://github.com/honsunrise/libusb-rs"
+repository = "https://github.com/honsunrise/libusb-rs"
+
+[workspace.lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+
+[package]
+name = "libusb-rs"
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform pure-Rust USB enumeration, binary descriptor parsing, hotplug watching, and control/bulk/interrupt transfers"
+homepage.workspace = true
+repository.workspace = true
+keywords = ["usb", "nusb", "hardware", "descriptors", "hotplug"]
 categories = ["hardware-support", "os"]
 readme = "README.md"
-include = [
-  "/src/**",
-  "/tests/**",
-  "/examples/**",
-  "/README.md",
-  "/LICENSE-APACHE",
-  "/Cargo.toml",
-  "/nsh.json",
+exclude = [
+  "crates/*",
+  ".github/*",
+  "devenv.*",
+  ".clippy.toml",
+  ".rustfmt.toml",
+  ".taplo.toml",
+  "rust-toolchain.toml",
 ]
 
 [features]
-default = ["nsh"]
-nsh = []
+default = []
+nsh = ["dep:nsh-core"]
 
 [dependencies]
 futures-core = "0.3"
-nsh-core = { version = "=0.11.1", default-features = false }
+nsh-core = { version = "=0.11.1", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 
@@ -34,13 +50,9 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 nusb = { version = "0.2", features = ["tokio"] }
 
 [dev-dependencies]
-nsh-core = { version = "=0.11.1", features = ["declarations"] }
-tempfile = "3"
-
-[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
-nsh-engine = { version = "=0.11.1", default-features = false }
-nsh-testing = { version = "=0.11.1", features = ["bundle"] }
+serde_json = "1"
 
 [lints.rust]
-missing_docs = "warn"
+missing_docs = "deny"
 unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"

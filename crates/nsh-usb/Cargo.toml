@@ -1,0 +1,48 @@
+[package]
+name = "nsh-usb"
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cross-platform pure-Rust USB enumeration, descriptor parsing, hotplug, and transfers for Native Shell"
+homepage.workspace = true
+repository.workspace = true
+keywords = ["nsh", "nshm", "usb", "nusb", "hardware"]
+categories = ["hardware-support", "os"]
+readme = "../../README.md"
+include = [
+  "/src/**",
+  "/tests/**",
+  "/examples/README.md",
+  "/examples/usb-inspector/*.ts",
+  "/examples/usb-inspector/*.tsx",
+  "/examples/usb-inspector/*.json",
+  "/LICENSE-APACHE",
+  "/Cargo.toml",
+  "/nsh.json",
+]
+
+[features]
+default = ["nsh"]
+nsh = []
+
+[dependencies]
+libusb-rs = { version = "=0.1.1", path = "../..", default-features = false, features = [
+  "nsh",
+] }
+nsh-core = { version = "=0.11.1", default-features = false }
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+nsh-core = { version = "=0.11.1", features = ["declarations"] }
+serde_json = "1"
+tempfile = "3"
+
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dev-dependencies]
+nsh-engine = { version = "=0.11.1", default-features = false }
+nsh-testing = { version = "=0.11.1", features = ["bundle"] }
+
+[lints.rust]
+missing_docs = "deny"
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"

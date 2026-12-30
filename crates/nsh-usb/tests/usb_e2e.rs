@@ -1,6 +1,5 @@
-//! End-to-end integration tests for `nsh-usb` using real `nusb::list_devices()`,
-//! real USB 2.0/3.0 binary descriptor parsing, real sysfs descriptors (when present),
-//! `watch_devices` lifecycle verification, and Native Shell capability enforcement.
+//! End-to-end Native Shell (`nsh-usb`) integration tests verifying `Usb` / `UsbDevice`
+//! bindings, capability enforcement, headless engine hotplug lifecycle, and TypeScript declarations.
 
 use std::sync::Arc;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -18,10 +17,9 @@ use nsh_core::geometry::{px, size};
 use nsh_core::{ApproxTextEngine, Core, Op};
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use nsh_engine::EngineConfig;
-use nsh_usb::{
-    Usb, UsbDevice, UsbDirection, UsbError, UsbTransferType, parse_config_descriptor,
-    parse_sysfs_descriptors, registry, start_hotplug_stream,
-};
+#[cfg(not(feature = "nsh"))]
+use nsh_usb::parse_config_descriptor;
+use nsh_usb::{Usb, UsbDevice, UsbDirection, UsbTransferType, registry, start_hotplug_stream};
 
 fn build_unrestricted_system() -> System {
     System::new(Arc::new(Access::all()), None, TrustedPaths::default(), Quotas::default())
@@ -52,7 +50,6 @@ fn open_and_list_devices_outside_tokio_runtime_return_errors_without_panicking()
         }
     }
 
-    // Denied authorization MUST still return ERR_ACCESS_DENIED before checking runtime context.
     let denied_list = poll_once_ready(Usb::list_devices(build_denied_system()))
         .expect_err("denied list_devices must return ERR_ACCESS_DENIED");
     assert_eq!(denied_list.code(), Some(codes::ACCESS_DENIED));
@@ -64,9 +61,6 @@ fn open_and_list_devices_outside_tokio_runtime_return_errors_without_panicking()
     };
     assert_eq!(denied_open.code(), Some(codes::ACCESS_DENIED));
 
-    // Platform enumeration outside Tokio runtime:
-    // - Linux/macOS keep working without a Tokio runtime.
-    // - Windows fails cleanly without panicking.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let enumerated = poll_once_ready(Usb::list_devices(build_unrestricted_system()))
         .expect("Linux/macOS list_devices must keep working outside Tokio runtime");
@@ -83,7 +77,6 @@ fn open_and_list_devices_outside_tokio_runtime_return_errors_without_panicking()
             .expect("list_devices succeeds inside Tokio runtime")
     };
 
-    // Unknown device ID on Linux/macOS returns ENOENT without panicking.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         let Err(not_found) =
@@ -94,7 +87,6 @@ fn open_and_list_devices_outside_tokio_runtime_return_errors_without_panicking()
         assert_eq!(not_found.code(), Some("ENOENT"));
     }
 
-    // Real enumerated device ID opened outside Tokio runtime MUST return an error, never panic.
     if let Some(first) = enumerated.first() {
         let Err(open_err) = poll_once_ready(UsbDevice::open(first.id.clone(), build_unrestricted_system()))
         else {
@@ -133,8 +125,6 @@ async fn real_nusb_list_devices_enumerates_host_cleanly() {
         assert!(dev.device_protocol <= 255);
     }
 
-    // Mutating VID in a real enumerated device's ID (simulating bus+address reuse by a different
-    // device) MUST fail with ENOENT rather than opening the device at the same bus+address.
     if let Some(first) = devices.first() {
         let stale_id = first.id.replace(
             &format!(":vid={:04x}:", first.vendor_id),
@@ -148,53 +138,14 @@ async fn real_nusb_list_devices_enumerates_host_cleanly() {
     }
 }
 
-#[cfg(target_os = "linux")]
 #[test]
-fn real_linux_sysfs_descriptors_parse_when_readable() {
-    let Ok(entries) = std::fs::read_dir("/sys/bus/usb/devices") else {
-        return;
-    };
-    let mut parsed_count = 0usize;
-    for entry in entries.flatten() {
-        let desc_path = entry.path().join("descriptors");
-        if let Ok(bytes) = std::fs::read(&desc_path)
-            && !bytes.is_empty()
-        {
-            let (dev, cfgs) = parse_sysfs_descriptors(&bytes).unwrap_or_else(|err| {
-                panic!("failed to parse real sysfs USB descriptors at {}: {err}", desc_path.display())
-            });
-            assert_eq!(cfgs.len(), usize::from(dev.num_configurations));
-            if dev.usb_version >= 0x0300 {
-                assert_eq!(dev.max_packet_size_0, 512);
-            } else {
-                assert!(dev.max_packet_size_0 > 0 && dev.max_packet_size_0 <= 64);
-            }
-            parsed_count += 1;
-        }
-    }
-    // Verify we either parsed real kernel sysfs descriptors or host has no USB controllers exposed.
-    let _ = parsed_count;
-}
-
-#[test]
-fn usb_2_0_hid_composite_descriptor_decodes_accurately() {
-    // Real USB 2.0 Configuration Descriptor (wTotalLength = 41 bytes):
-    // - Config (9 bytes): bConfigurationValue=1, bmAttributes=0xA0 (bus-powered + remote wakeup), bMaxPower=50 (100 mA)
-    // - Interface 0 (9 bytes): HID Keyboard (class=3, subclass=1, protocol=1)
-    // - HID Descriptor (9 bytes, type=0x21)
-    // - Endpoint 1 IN Interrupt (7 bytes, addr=0x81, attr=0x03, maxPacket=8, interval=10)
-    // - Endpoint 2 OUT Bulk (7 bytes, addr=0x02, attr=0x02, maxPacket=64, interval=0)
+fn usb_2_0_hid_composite_descriptor_decodes_via_nsh_module() {
     #[rustfmt::skip]
     let raw: Vec<u8> = vec![
-        // Configuration descriptor (9)
         0x09, 0x02, 41, 0x00, 0x01, 0x01, 0x00, 0xA0, 50,
-        // Interface descriptor (9)
         0x09, 0x04, 0x00, 0x00, 0x02, 0x03, 0x01, 0x01, 0x00,
-        // HID descriptor (9, class-specific 0x21)
         0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 63, 0x00,
-        // Endpoint 0x81 Interrupt IN (7)
         0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 10,
-        // Endpoint 0x02 Bulk OUT (7)
         0x07, 0x05, 0x02, 0x02, 0x40, 0x00, 0,
     ];
 
@@ -204,89 +155,19 @@ fn usb_2_0_hid_composite_descriptor_decodes_accurately() {
     assert!(cfg.remote_wakeup);
     assert_eq!(cfg.max_power_ma, 100);
     assert_eq!(cfg.interfaces.len(), 1);
-
-    let iface = &cfg.interfaces[0];
-    assert_eq!(iface.interface_number, 0);
-    assert_eq!(iface.interface_class, 3);
-    assert_eq!(iface.interface_subclass, 1);
-    assert_eq!(iface.interface_protocol, 1);
-    assert_eq!(iface.endpoints.len(), 2);
-
-    assert_eq!(iface.endpoints[0].endpoint_address, 0x81);
-    assert_eq!(iface.endpoints[0].direction, UsbDirection::In);
-    assert_eq!(iface.endpoints[0].transfer_type, UsbTransferType::Interrupt);
-    assert_eq!(iface.endpoints[0].max_packet_size, 8);
-    assert_eq!(iface.endpoints[0].interval, 10);
-
-    assert_eq!(iface.endpoints[1].endpoint_address, 0x02);
-    assert_eq!(iface.endpoints[1].direction, UsbDirection::Out);
-    assert_eq!(iface.endpoints[1].transfer_type, UsbTransferType::Bulk);
-    assert_eq!(iface.endpoints[1].max_packet_size, 64);
-}
-
-#[test]
-fn usb_3_0_superspeed_stream_with_device_descriptor_and_companion_decodes() {
-    #[rustfmt::skip]
-    let sysfs_stream: Vec<u8> = vec![
-        // Device descriptor (18 bytes, bcdUSB = 0x0310, VID = 0x1D6B, PID = 0x0003, numConfigs = 1)
-        0x12, 0x01, 0x10, 0x03, 0x09, 0x00, 0x03, 0x09,
-        0x6B, 0x1D, 0x03, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x01,
-        // Config descriptor (9 bytes, wTotalLength = 31, selfPowered=1, bMaxPower=10 -> 80 mA at USB 3.x)
-        0x09, 0x02, 31, 0x00, 0x01, 0x01, 0x00, 0xC0, 10,
-        // Interface 0 (9 bytes, Vendor-specific 0xFF)
-        0x09, 0x04, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00, 0x00,
-        // Endpoint 0x81 Bulk IN maxPacket=1024 (7 bytes)
-        0x07, 0x05, 0x81, 0x02, 0x00, 0x04, 0x00,
-        // SuperSpeed Endpoint Companion (6 bytes, type=0x30)
-        0x06, 0x30, 0x0F, 0x00, 0x00, 0x00,
-    ];
-
-    let (dev, cfgs) = parse_sysfs_descriptors(&sysfs_stream).expect("parse USB 3.1 sysfs stream");
-    assert_eq!(dev.usb_version, 0x0310);
-    assert_eq!(dev.max_packet_size_0, 512);
-    assert_eq!(dev.vendor_id, 0x1D6B);
-    assert_eq!(dev.product_id, 0x0003);
-    assert_eq!(cfgs.len(), 1);
-    assert!(cfgs[0].self_powered);
-    assert_eq!(cfgs[0].max_power_ma, 80);
-    assert_eq!(cfgs[0].interfaces[0].endpoints[0].max_packet_size, 1024);
-}
-
-#[test]
-fn usb_2_0_device_descriptor_keeps_direct_max_packet_size_0_and_invalid_usb3_exponent_rejected() {
-    #[rustfmt::skip]
-    let usb2_sysfs: Vec<u8> = vec![
-        // Device descriptor (18 bytes, bcdUSB = 0x0200, bMaxPacketSize0 = 64, numConfigs = 1)
-        0x12, 0x01, 0x00, 0x02, 0x09, 0x00, 0x01, 64,
-        0x6B, 0x1D, 0x02, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x01,
-        // Minimal valid config descriptor (9 bytes, bMaxPower = 50 -> 100 mA at USB 2.0)
-        0x09, 0x02, 0x09, 0x00, 0x00, 0x01, 0x00, 0xA0, 50,
-    ];
-    let (dev, cfgs) = parse_sysfs_descriptors(&usb2_sysfs).expect("parse USB 2.0 sysfs stream");
-    assert_eq!(dev.usb_version, 0x0200);
-    assert_eq!(dev.max_packet_size_0, 64);
-    assert_eq!(cfgs.len(), 1);
-    assert_eq!(cfgs[0].max_power_ma, 100);
-
-    // USB 3.1 descriptor with invalid bMaxPacketSize0 exponent (must be 9).
-    let mut bad_usb3 = usb2_sysfs;
-    bad_usb3[2] = 0x10;
-    bad_usb3[3] = 0x03;
-    bad_usb3[7] = 0x08;
-    assert!(matches!(parse_sysfs_descriptors(&bad_usb3), Err(UsbError::InvalidInput(_))));
+    assert_eq!(cfg.interfaces[0].endpoints[0].direction, UsbDirection::In);
+    assert_eq!(cfg.interfaces[0].endpoints[0].transfer_type, UsbTransferType::Interrupt);
+    assert_eq!(cfg.interfaces[0].endpoints[1].direction, UsbDirection::Out);
+    assert_eq!(cfg.interfaces[0].endpoints[1].transfer_type, UsbTransferType::Bulk);
 }
 
 #[test]
 fn nsh_versioned_config_descriptor_scales_superspeed_power_correctly() {
     #[rustfmt::skip]
     let superspeed_cfg: Vec<u8> = vec![
-        // Config descriptor (9 bytes, wTotalLength = 31, selfPowered=1, bMaxPower=10 -> 80 mA at USB 3.x)
         0x09, 0x02, 31, 0x00, 0x01, 0x01, 0x00, 0xC0, 10,
-        // Interface 0 (9 bytes)
         0x09, 0x04, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00, 0x00,
-        // Endpoint 0x81 Bulk IN maxPacket=1024 (7 bytes)
         0x07, 0x05, 0x81, 0x02, 0x00, 0x04, 0x00,
-        // SuperSpeed Endpoint Companion (6 bytes, type=0x30)
         0x06, 0x30, 0x0F, 0x00, 0x00, 0x00,
     ];
 
@@ -295,144 +176,8 @@ fn nsh_versioned_config_descriptor_scales_superspeed_power_correctly() {
     assert_eq!(cfg_v3.max_power_ma, 80);
     assert_eq!(cfg_v3.interfaces[0].endpoints[0].max_packet_size, 1024);
 
-    // Default unversioned entry preserves USB 2.0 compatibility (2 mA units).
     let cfg_default = Usb::parse_config_descriptor(superspeed_cfg).expect("parse default USB 2.0");
     assert_eq!(cfg_default.max_power_ma, 20);
-
-    // USB 2.0 bMaxPower = 50 -> 100 mA.
-    let usb2_cfg = vec![0x09, 0x02, 0x09, 0x00, 0x00, 0x01, 0x00, 0xA0, 50];
-    let parsed_v2 = Usb::parse_config_descriptor_with_usb_version(usb2_cfg.clone(), 0x0200)
-        .expect("parse USB 2.0 config with bcdUSB = 0x0200");
-    assert_eq!(parsed_v2.max_power_ma, 100);
-    let parsed_default_v2 = Usb::parse_config_descriptor(usb2_cfg).expect("parse USB 2.0 default");
-    assert_eq!(parsed_default_v2.max_power_ma, 100);
-}
-
-#[test]
-fn superspeed_and_usb2_endpoint_max_packet_size_mask_matches_nusb() {
-    #[rustfmt::skip]
-    let build_superspeed_cfg = |w_max_packet_size: u16| -> Vec<u8> {
-        let [mps_lo, mps_hi] = w_max_packet_size.to_le_bytes();
-        vec![
-            // Config descriptor (9 bytes, wTotalLength = 31, selfPowered=1, bMaxPower=10 -> 80 mA at USB 3.x)
-            0x09, 0x02, 31, 0x00, 0x01, 0x01, 0x00, 0xC0, 10,
-            // Interface 0 (9 bytes, Vendor-specific 0xFF)
-            0x09, 0x04, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00, 0x00,
-            // Endpoint 0x81 Bulk IN (7 bytes)
-            0x07, 0x05, 0x81, 0x02, mps_lo, mps_hi, 0x00,
-            // SuperSpeed Endpoint Companion (6 bytes, type=0x30)
-            0x06, 0x30, 0x0F, 0x00, 0x00, 0x00,
-        ]
-    };
-
-    for raw_mps in [0x0400u16, 0x8400u16] {
-        let cfg_bytes = build_superspeed_cfg(raw_mps);
-        let parsed = Usb::parse_config_descriptor_with_usb_version(cfg_bytes.clone(), 0x0310)
-            .expect("parse SuperSpeed configuration descriptor");
-        assert_eq!(parsed.max_power_ma, 80, "bMaxPower scaling for USB 3.x must stay 8 mA/unit");
-        assert_eq!(
-            parsed.interfaces[0].endpoints[0].max_packet_size, 1024,
-            "wMaxPacketSize=0x{raw_mps:04x} must mask reserved high bits to 1024"
-        );
-
-        // Verify parse_sysfs_descriptors produces the same masked maxPacketSize.
-        #[rustfmt::skip]
-        let mut sysfs = vec![
-            0x12, 0x01, 0x10, 0x03, 0x09, 0x00, 0x03, 0x09,
-            0x6B, 0x1D, 0x03, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x01,
-        ];
-        sysfs.extend_from_slice(&cfg_bytes);
-        let (_dev, cfgs) = parse_sysfs_descriptors(&sysfs).expect("parse SuperSpeed sysfs stream");
-        assert_eq!(cfgs[0].interfaces[0].endpoints[0].max_packet_size, 1024);
-
-        // Cross-check directly against real `nusb::descriptors::ConfigurationDescriptor`.
-        #[cfg(any(
-            target_os = "linux",
-            target_os = "android",
-            target_os = "windows",
-            target_os = "macos"
-        ))]
-        {
-            let nusb_cfg = nusb::descriptors::ConfigurationDescriptor::new(&cfg_bytes)
-                .expect("nusb parses configuration descriptor");
-            let nusb_ep = nusb_cfg
-                .interface_alt_settings()
-                .next()
-                .and_then(|alt| alt.endpoints().next())
-                .expect("nusb parses endpoint descriptor");
-            assert_eq!(
-                parsed.interfaces[0].endpoints[0].max_packet_size,
-                u16::try_from(nusb_ep.max_packet_size()).unwrap()
-            );
-        }
-    }
-
-    // USB 2.0 high-bandwidth endpoint: wMaxPacketSize = 0x1400 (bits 12..=11 = 2 extra txns, low 11 bits = 1024).
-    #[rustfmt::skip]
-    let usb2_high_bw: Vec<u8> = vec![
-        0x09, 0x02, 25, 0x00, 0x01, 0x01, 0x00, 0xA0, 50,
-        0x09, 0x04, 0x00, 0x00, 0x01, 0xFF, 0x00, 0x00, 0x00,
-        0x07, 0x05, 0x81, 0x01, 0x00, 0x14, 0x01,
-    ];
-    let parsed_usb2 = Usb::parse_config_descriptor_with_usb_version(usb2_high_bw, 0x0200)
-        .expect("parse USB 2.0 high-bandwidth descriptor");
-    assert_eq!(parsed_usb2.max_power_ma, 100);
-    assert_eq!(parsed_usb2.interfaces[0].endpoints[0].max_packet_size, 1024);
-}
-
-#[test]
-fn parse_sysfs_descriptors_rejects_truncated_and_mismatched_config_counts() {
-    #[rustfmt::skip]
-    let dev_only: Vec<u8> = vec![
-        0x12, 0x01, 0x10, 0x03, 0x09, 0x00, 0x03, 0x09,
-        0x6B, 0x1D, 0x03, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x01,
-    ];
-    let single_cfg: Vec<u8> = vec![0x09, 0x02, 0x09, 0x00, 0x00, 0x01, 0x00, 0xC0, 10];
-
-    // Device descriptor alone with bNumConfigurations = 1 must fail.
-    assert!(matches!(parse_sysfs_descriptors(&dev_only), Err(UsbError::InvalidInput(_))));
-
-    // Device descriptor declaring 0 configurations must fail.
-    let mut zero_cfg_dev = dev_only.clone();
-    zero_cfg_dev[17] = 0;
-    assert!(matches!(parse_sysfs_descriptors(&zero_cfg_dev), Err(UsbError::InvalidInput(_))));
-
-    // Declares 2 configurations, only 1 provided.
-    let mut expects_two = dev_only.clone();
-    expects_two[17] = 2;
-    expects_two.extend_from_slice(&single_cfg);
-    assert!(matches!(parse_sysfs_descriptors(&expects_two), Err(UsbError::InvalidInput(_))));
-
-    // Declares 1 configuration, 2 provided.
-    let mut has_extra = dev_only.clone();
-    has_extra.extend_from_slice(&single_cfg);
-    has_extra.extend_from_slice(&single_cfg);
-    assert!(matches!(parse_sysfs_descriptors(&has_extra), Err(UsbError::InvalidInput(_))));
-
-    // Declares 1 configuration, 1 provided -> valid.
-    let mut valid = dev_only;
-    valid.extend_from_slice(&single_cfg);
-    let (dev, cfgs) = parse_sysfs_descriptors(&valid).expect("matching config count succeeds");
-    assert_eq!(dev.num_configurations, 1);
-    assert_eq!(dev.max_packet_size_0, 512);
-    assert_eq!(cfgs.len(), 1);
-}
-
-#[test]
-fn malformed_and_truncated_descriptors_are_rejected() {
-    assert!(parse_config_descriptor(&[]).is_err());
-    assert!(parse_config_descriptor(&[0x09, 0x01, 0x00, 0x00, 0, 0, 0, 0, 0]).is_err());
-    // wTotalLength exceeds slice length.
-    assert!(parse_config_descriptor(&[0x09, 0x02, 32, 0x00, 1, 1, 0, 0x80, 50]).is_err());
-    // Sub-descriptor with bLength = 0 (infinite loop guard).
-    assert!(parse_config_descriptor(&[0x09, 0x02, 12, 0x00, 1, 1, 0, 0x80, 50, 0x00, 0x04, 0x00]).is_err());
-    // Endpoint before any interface.
-    assert!(
-        parse_config_descriptor(&[
-            0x09, 0x02, 16, 0x00, 1, 1, 0, 0x80, 50, 0x07, 0x05, 0x81, 0x02, 0x40, 0x00, 0x00
-        ])
-        .is_err()
-    );
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -442,7 +187,6 @@ async fn watch_devices_stream_starts_and_stops_cleanly() {
     let (mut rx, stop_flag) = start_hotplug_stream(&sys).expect("start hotplug watcher");
     tokio::time::sleep(std::time::Duration::from_millis(80)).await;
     stop_flag.store(true, Ordering::Release);
-    // Receiver MUST terminate (yield None) promptly once the hotplug thread observes stop_flag.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -527,7 +271,6 @@ fn engine_flush_reaches_idle_with_active_hotplug_watcher() {
     };
     let (engine, _batches) = nsh_testing::start(config).expect("start headless NSH engine");
 
-    // Wait for the watcher component to mount and publish the live hotplug thread stop handle.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let weak_stop = loop {
         if let Some(slot) = WATCHER_STOP_WEAK.get()
@@ -583,7 +326,6 @@ async fn core_start_handoff_to_spawn_leaves_no_pending_async_calls() {
     let weak_stop = Arc::downgrade(&stop_flag);
     let loop_stop = stop_flag.clone();
 
-    // Mirror Usb::watch_devices: CallCx::start runs only setup and hands off to element::spawn.
     let setup_task: nsh_core::element::TaskStart = Box::new(move || {
         Box::pin(async move {
             let _spawned = nsh_core::element::spawn(async move {
@@ -651,17 +393,12 @@ async fn os_permission_error_maps_to_eacces_distinct_from_capability_denial() {
         return;
     };
 
-    // Denied NSH capability MUST produce ERR_ACCESS_DENIED before touching the OS device node.
     let denied = build_denied_system();
     let Err(cap_err) = UsbDevice::open(first.id.clone(), denied).await else {
         panic!("denied system must reject UsbDevice::open");
     };
     assert_eq!(cap_err.code(), Some(codes::ACCESS_DENIED));
 
-    // With unrestricted capabilities, verify exact OS behavior against the real device node state:
-    // - If `/dev/bus/usb/{bus:03}/{addr:03}` exists and denies RDWR, open MUST fail with EACCES.
-    // - If the node is absent (container without /dev/bus/usb) or device unplugged, allow
-    //   ERR_USB_CLOSED / ENOENT while still asserting it is never misclassified as ERR_ACCESS_DENIED.
     #[cfg(target_os = "linux")]
     let node_probe = {
         let node_path = format!("/dev/bus/usb/{:03}/{:03}", first.bus_number, first.device_address);
@@ -776,7 +513,6 @@ fn typescript_declarations_match_nsh_feature_flag() {
             !decls.contains("UsbDevice"),
             "disabled nsh feature must not export UsbDevice in declarations:\n{decls}"
         );
-        // Rust descriptor parsing remains available when `nsh` feature is disabled.
         let cfg = parse_config_descriptor(&[0x09, 0x02, 0x09, 0x00, 0x00, 0x01, 0x00, 0xA0, 50])
             .expect("Rust descriptor parser works without nsh feature");
         assert_eq!(cfg.max_power_ma, 100);

@@ -11,7 +11,7 @@ Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX application demo
 Add `nsh-usb` to your app's `nsh.json` via the NSH CLI:
 
 ```sh
-nsh add --path /path/to/nsh-usb
+nsh add --path /path/to/libusb-rs/crates/nsh-usb
 ```
 
 Declare `application: true` in `capabilities` to permit sandboxed USB enumeration, hotplug watching, and device access:
@@ -32,10 +32,10 @@ Declare `application: true` in `capabilities` to permit sandboxed USB enumeratio
 
 ## Running the Example
 
-Launch the interactive inspector with the NSH CLI:
+Launch the interactive inspector with the NSH CLI from the repository root:
 
 ```sh
-devenv shell -- nsh run examples/usb-inspector
+devenv shell -- nsh run crates/nsh-usb/examples/usb-inspector
 ```
 
 ## Automated Headless Verification
@@ -43,5 +43,5 @@ devenv shell -- nsh run examples/usb-inspector
 The example application (`App.tsx` and `App.test.tsx`) is verified end-to-end by the integration test suite:
 
 ```sh
-devenv shell -- cargo test --locked --test examples_e2e
+devenv shell -- cargo test -p nsh-usb --test examples_e2e
 ```

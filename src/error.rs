@@ -1,10 +1,8 @@
-//! Error types and stable error codes for `nsh-usb`.
+//! Error types and stable error codes for `libusb-rs`.
 
 use std::fmt;
 
-use nsh_core::element::{JsError, codes};
-
-/// Error returned by `nsh-usb` device enumeration, descriptor parsing, and transfers.
+/// Error returned by `libusb-rs` device enumeration, descriptor parsing, and transfers.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UsbError {
@@ -137,8 +135,11 @@ impl From<nusb::transfer::TransferError> for UsbError {
     }
 }
 
-impl From<UsbError> for JsError {
+#[cfg(feature = "nsh")]
+impl From<UsbError> for nsh_core::element::JsError {
     fn from(err: UsbError) -> Self {
+        use nsh_core::element::{JsError, codes};
+
         match err {
             UsbError::AccessDenied {
                 permission,
@@ -172,18 +173,31 @@ mod tests {
     fn linux_other_nusb_enodev_maps_to_closed_while_other_errnos_preserve_codes() {
         let enodev = map_other_nusb_error(Some(LINUX_ENODEV), "No such device".to_owned());
         assert!(matches!(enodev, UsbError::Closed(_)));
-        assert_eq!(JsError::from(enodev).code(), Some("ERR_USB_CLOSED"));
+        #[cfg(feature = "nsh")]
+        assert_eq!(nsh_core::element::JsError::from(enodev).code(), Some("ERR_USB_CLOSED"));
 
         let eacces = map_other_nusb_error(Some(13), "Permission denied".to_owned());
-        assert!(matches!(eacces, UsbError::Io(_)));
-        assert_eq!(JsError::from(eacces).code(), Some("EACCES"));
+        match &eacces {
+            UsbError::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(13)),
+            other => panic!("expected Io(EACCES), got {other:?}"),
+        }
+        #[cfg(feature = "nsh")]
+        assert_eq!(nsh_core::element::JsError::from(eacces).code(), Some("EACCES"));
 
         let enoent = map_other_nusb_error(Some(2), "No such file or directory".to_owned());
-        assert!(matches!(enoent, UsbError::Io(_)));
-        assert_eq!(JsError::from(enoent).code(), Some("ENOENT"));
+        match &enoent {
+            UsbError::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(2)),
+            other => panic!("expected Io(ENOENT), got {other:?}"),
+        }
+        #[cfg(feature = "nsh")]
+        assert_eq!(nsh_core::element::JsError::from(enoent).code(), Some("ENOENT"));
 
         let ebusy = map_other_nusb_error(Some(16), "Device or resource busy".to_owned());
-        assert!(matches!(ebusy, UsbError::Io(_)));
-        assert_eq!(JsError::from(ebusy).code(), Some("EBUSY"));
+        match &ebusy {
+            UsbError::Io(io_err) => assert_eq!(io_err.raw_os_error(), Some(16)),
+            other => panic!("expected Io(EBUSY), got {other:?}"),
+        }
+        #[cfg(feature = "nsh")]
+        assert_eq!(nsh_core::element::JsError::from(ebusy).code(), Some("EBUSY"));
     }
 }

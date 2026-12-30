@@ -42,8 +42,11 @@ jobs:
 
       - name: Check docs and package
         run: |
-          cargo doc --no-deps
-          cargo package --list
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+          cargo package -p libusb-rs --list | tee /tmp/libusb-rs-pkg.list
+          grep -qx 'LICENSE-APACHE' /tmp/libusb-rs-pkg.list
+          cargo package -p nsh-usb --list | tee /tmp/nsh-usb-pkg.list
+          grep -qx 'LICENSE-APACHE' /tmp/nsh-usb-pkg.list
 
   test:
     name: test (${{ matrix.os }})
@@ -61,11 +64,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Run Clippy
+        shell: bash
         run: |
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo clippy --locked --no-default-features --all-targets -- -D warnings
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p libusb-rs --no-default-features --all-targets -- -D warnings
+          cargo clippy -p nsh-usb --no-default-features --all-targets -- -D warnings
 
-      - name: Run tests
+      - name: Run tests (workspace, standalone core, and headless TSX example E2E)
+        shell: bash
         run: |
-          cargo test --locked
-          cargo test --locked --no-default-features
+          cargo test --workspace
+          cargo test -p libusb-rs --no-default-features
+          cargo test -p nsh-usb --no-default-features
