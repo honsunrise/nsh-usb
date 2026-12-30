@@ -41,7 +41,7 @@ fn open_and_list_devices_outside_tokio_runtime_return_errors_without_panicking()
     use std::task::{Context, Poll, Waker};
 
     fn poll_once_ready<T>(fut: impl Future<Output = T>) -> T {
-        let mut pinned = Box::pin(fut);
+        let mut pinned = std::pin::pin!(fut);
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         match pinned.as_mut().poll(&mut cx) {

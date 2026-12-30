@@ -3460,7 +3460,7 @@ mod native_tests {
         let handle = rt.handle().clone();
 
         let close_result = rt.block_on(async {
-            let mut fut = Box::pin(run_cancellable_claim_op(
+            let mut fut = std::pin::pin!(run_cancellable_claim_op(
                 &handle,
                 move || {
                     invoked_flag.store(true, Ordering::Release);
@@ -3511,7 +3511,7 @@ mod native_tests {
         let claim_guard2 = ClaimGuard::new(state, 1);
 
         {
-            let mut fut = Box::pin(run_cancellable_claim_op(
+            let mut fut = std::pin::pin!(run_cancellable_claim_op(
                 &handle,
                 move || {
                     invoked_cancel_flag.store(true, Ordering::Release);
@@ -4108,7 +4108,7 @@ mod native_tests {
     #[test]
     fn async_usb_ops_fail_cleanly_outside_tokio_runtime_without_panicking() {
         fn poll_once_ready<T>(fut: impl Future<Output = T>) -> T {
-            let mut pinned = Box::pin(fut);
+            let mut pinned = std::pin::pin!(fut);
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
             match pinned.as_mut().poll(&mut cx) {
@@ -4455,7 +4455,7 @@ mod native_tests {
         let (closed_tx, closed_rx) = watch::channel(false);
 
         let err = rt.block_on(async {
-            let mut fut = Box::pin(run_blocking_control_op(
+            let mut fut = std::pin::pin!(run_blocking_control_op(
                 &handle,
                 &closed_rx,
                 GuardDropFlag(guard_dropped.clone()),
@@ -4504,7 +4504,7 @@ mod native_tests {
         let (_closed_tx2, closed_rx2) = watch::channel(false);
 
         {
-            let mut fut = Box::pin(run_blocking_control_op(
+            let mut fut = std::pin::pin!(run_blocking_control_op(
                 &handle,
                 &closed_rx2,
                 GuardDropFlag(guard2_dropped.clone()),
@@ -4581,7 +4581,7 @@ mod native_tests {
         }
 
         rt.block_on(async {
-            let mut fut = Box::pin(run_blocking_control_op(
+            let mut fut = std::pin::pin!(run_blocking_control_op(
                 &handle,
                 &closed_rx,
                 DropFlag(guard_dropped.clone()),
@@ -4626,7 +4626,7 @@ mod native_tests {
         let claim_guard = ClaimGuard::new(state, 0);
 
         rt.block_on(async {
-            let mut fut = Box::pin(run_cancellable_claim_op(
+            let mut fut = std::pin::pin!(run_cancellable_claim_op(
                 &handle,
                 move || {
                     let _ = claim_started_tx.send(());

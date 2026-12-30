@@ -1,6 +1,6 @@
 # libusb-rs
 
-Pure-Rust cross-platform USB enumeration, binary descriptor parsing, hotplug watching, and control/bulk/interrupt transfers powered by `nusb` (`0.2`) and Tokio, shipped with its Native Shell (`nsh` `0.11.1`) module wrapper (`nsh-usb`).
+Pure-Rust cross-platform USB enumeration, binary descriptor parsing, hotplug watching, and control/bulk/interrupt transfers powered by `nusb` (`0.2`) and Tokio, shipped with its Native Shell (`nsh` `0.12.0`) module wrapper (`nsh-usb`).
 
 Repository: <https://github.com/honsunrise/libusb-rs>
 
@@ -62,7 +62,7 @@ stop();
 
 ## Examples
 
-Complete, standalone Native Shell (`0.11.1`) TSX example application lives under [`crates/nsh-usb/examples/`](crates/nsh-usb/examples/README.md):
+Complete, standalone Native Shell (`0.12.0`) TSX example application lives under [`crates/nsh-usb/examples/`](crates/nsh-usb/examples/README.md):
 
 - [`crates/nsh-usb/examples/usb-inspector`](crates/nsh-usb/examples/usb-inspector): Interactive USB device inspector enumerating host devices with `Usb.listDevices()`, toggling live hotplug watching with `Usb.watchDevices()`, and inspecting device configuration descriptors with `UsbDevice.open()`.
 
@@ -72,7 +72,7 @@ This repository uses [devenv](https://devenv.sh/) (native 2.x workflow) with:
 
 - Pinned Rust toolchain in `rust-toolchain.toml` (`1.99.1`, MSRV `1.97`) via `oxalica/rust-overlay`
 - Nightly `rustfmt` (`RUSTFMT`) and `taplo` for Rust and TOML formatting
-- Native Shell CLI (`nsh 0.11.1`) via [`honsunrise/nsh-nix`](https://github.com/honsunrise/nsh-nix)
+- Native Shell CLI (`nsh 0.12.0`) via [`honsunrise/nsh-nix`](https://github.com/honsunrise/nsh-nix)
 
 Enter the shell or run project commands directly (works identically in CI without direnv):
 

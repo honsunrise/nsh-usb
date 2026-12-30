@@ -4,9 +4,8 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.97"
+rust-version = "1.101"
 license = "Apache-2.0"
-homepage = "https://github.com/honsunrise/libusb-rs"
 repository = "https://github.com/honsunrise/libusb-rs"
 
 [workspace.lints.rust]
@@ -16,12 +15,11 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [package]
 name = "libusb-rs"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Cross-platform pure-Rust USB enumeration, binary descriptor parsing, hotplug watching, and control/bulk/interrupt transfers"
-homepage.workspace = true
 repository.workspace = true
 keywords = ["usb", "nusb", "hardware", "descriptors", "hotplug"]
 categories = ["hardware-support", "os"]
@@ -42,7 +40,7 @@ nsh = ["dep:nsh-core"]
 
 [dependencies]
 futures-core = "0.3"
-nsh-core = { version = "=0.11.1", default-features = false, optional = true }
+nsh-core = { version = "=0.12.0", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 

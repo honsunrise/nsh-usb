@@ -1,6 +1,6 @@
 # nsh-usb Examples
 
-Standalone [Native Shell (NSH)](https://nsh.dev) (`0.11.1`) TSX application demonstrating cross-platform USB device enumeration, descriptor inspection, and hotplug watching with `nsh-usb`.
+Standalone [Native Shell (NSH)](https://nsh.dev) (`0.12.0`) TSX application demonstrating cross-platform USB device enumeration, descriptor inspection, and hotplug watching with `nsh-usb`.
 
 | Example | APIs Demonstrated | Capabilities |
 | --- | --- | --- |
